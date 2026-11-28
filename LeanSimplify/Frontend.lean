@@ -1,0 +1,361 @@
+import Lean
+import Lake
+import Lake.Load.Workspace
+
+open Lean Elab
+
+namespace LeanSimplify
+
+/-- Loaded Lake workspace context (if operating inside a Lake project). -/
+structure WorkspaceCtx where
+  workspace  : Lake.Workspace
+  rootDir    : System.FilePath
+  searchPath : SearchPath
+
+/-- Result of elaborating a single Lean source file through Lean's own frontend. -/
+structure ElaboratedFile where
+  filePath    : System.FilePath
+  moduleName  : Name
+  content     : String
+  fileMap     : FileMap
+  headerStx   : Syntax
+  imports     : Array Import
+  commands    : Array Syntax
+  headerEnv   : Environment
+  env         : Environment
+  infoTrees   : Array InfoTree
+  messages    : MessageLog
+  hasErrors   : Bool
+  moduleRefs  : Lean.Server.ModuleRefs
+
+/-- Walk upward from `startDir` looking for `lakefile.toml` or `lakefile.lean`. -/
+partial def findLakeRoot? (startDir : System.FilePath) : IO (Option System.FilePath) := do
+  let abs ← IO.FS.realPath startDir
+  go abs
+where
+  go (dir : System.FilePath) : IO (Option System.FilePath) := do
+    if (← (dir / "lakefile.toml").pathExists) || (← (dir / "lakefile.lean").pathExists) then
+      return some dir
+    match dir.parent with
+    | none => return none
+    | some p =>
+      if p == dir then return none
+      else go p
+
+/-- Initialize `Lean.searchPathRef` from the current toolchain's sysroot (fallback when no Lake workspace). -/
+def initDefaultSearchPath : IO Unit := do
+  Lean.initSearchPath (← Lean.findSysroot)
+
+/-- Load a Lake workspace from `wsDir` using Lake's library API and configure `Lean.searchPathRef`. -/
+def loadLakeWorkspace (wsDir : System.FilePath) : IO WorkspaceCtx := do
+  let absDir ← IO.FS.realPath wsDir
+  let (elan?, lean?, lake?) ← Lake.findInstall?
+  let some lean := lean?
+    | throw <| IO.userError "could not locate Lean installation"
+  let lake := lake?.getD (Lake.LakeInstall.ofLean lean)
+  let lakeEnv ← match (← (Lake.Env.compute lake lean elan?).toBaseIO) with
+    | .ok env => pure env
+    | .error e => throw <| IO.userError s!"failed to compute Lake.Env: {e}"
+  let loadCfg : Lake.LoadConfig := {
+    lakeEnv := lakeEnv
+    wsDir := absDir
+  }
+  let ws? ← ((Lake.loadWorkspace loadCfg).run (Lake.MonadLog.stderr .warning)).toBaseIO
+  match ws? with
+  | .ok ws =>
+    let existing ← Lean.searchPathRef.get
+    let sp := ws.augmentedLeanPath ++ existing
+    Lean.searchPathRef.set sp
+    return { workspace := ws, rootDir := absDir, searchPath := sp }
+  | .error _ =>
+    throw <| IO.userError s!"failed to load Lake workspace at {absDir}"
+
+/-- Discover all `.lean` source files belonging to the root package of a Lake workspace. -/
+def workspaceLeanFiles (wsCtx : WorkspaceCtx) : IO (Array (System.FilePath × Name)) := do
+  let ws := wsCtx.workspace
+  let pkg := ws.root
+  let mut seen : Std.HashSet String := {}
+  let mut result : Array (System.FilePath × Name) := #[]
+  for lib in pkg.leanLibs do
+    let mods ← lib.getModuleArray
+    for m in mods do
+      let p := m.leanFile
+      if ← p.pathExists then
+        let rp := (← IO.FS.realPath p).toString
+        if !seen.contains rp then
+          seen := seen.insert rp
+          result := result.push (p, m.name)
+  for exe in pkg.leanExes do
+    let m := exe.root
+    let p := m.leanFile
+    if ← p.pathExists then
+      let rp := (← IO.FS.realPath p).toString
+      if !seen.contains rp then
+        seen := seen.insert rp
+        result := result.push (p, m.name)
+  return result
+
+/-- Infer a Lean module name for `filePath` (using the Lake workspace if available). -/
+def inferModuleName (wsCtx? : Option WorkspaceCtx) (filePath : System.FilePath) : IO Name := do
+  if let some wsCtx := wsCtx? then
+    let abs ← IO.FS.realPath filePath
+    if let some mod := wsCtx.workspace.findModuleBySrc? abs then
+      return mod.name
+    if let some mod := wsCtx.workspace.findModuleBySrc? filePath then
+      return mod.name
+  let stem := filePath.fileStem.getD "Main"
+  return Name.mkSimple stem
+
+/-- Return the Lake-configured `Lean.Options` for `filePath` (e.g. `autoImplicit`, `maxHeartbeats`,
+    library-specific options), or `Options.empty` if outside a Lake workspace. -/
+def moduleLeanOptions (wsCtx? : Option WorkspaceCtx) (filePath : System.FilePath) : IO Options := do
+  if let some wsCtx := wsCtx? then
+    let abs ← IO.FS.realPath filePath
+    if let some mod := wsCtx.workspace.findModuleBySrc? abs then
+      return mod.leanOptions.toOptions
+    if let some mod := wsCtx.workspace.findModuleBySrc? filePath then
+      return mod.leanOptions.toOptions
+    return wsCtx.workspace.root.leanOptions.toOptions
+  return Options.empty
+
+/-- Recursively collect `.lean` files from CLI target paths (files or directories). -/
+partial def collectTargetFiles (wsCtx? : Option WorkspaceCtx) (targets : Array System.FilePath) :
+    IO (Array (System.FilePath × Name)) := do
+  if targets.isEmpty then
+    match wsCtx? with
+    | some wsCtx => return ← workspaceLeanFiles wsCtx
+    | none => return #[]
+  let mut out : Array (System.FilePath × Name) := #[]
+  let mut seen : Std.HashSet String := {}
+  for t in targets do
+    let paths ← gatherLeanFiles t
+    for p in paths do
+      let rp := (← IO.FS.realPath p).toString
+      if !seen.contains rp then
+        seen := seen.insert rp
+        let modName ← inferModuleName wsCtx? p
+        out := out.push (p, modName)
+  return out
+where
+  gatherLeanFiles (p : System.FilePath) : IO (Array System.FilePath) := do
+    if ← p.isDir then
+      let mut acc : Array System.FilePath := #[]
+      for entry in ← p.readDir do
+        let name := entry.fileName
+        if name == ".lake" || name == ".git" || name == "build" then
+          continue
+        let sub ← gatherLeanFiles entry.path
+        acc := acc ++ sub
+      return acc
+    else if p.extension == some "lean" then
+      return #[p]
+    else
+      return #[]
+
+private unsafe def enableInitializersImpl : IO Unit :=
+  Lean.enableInitializersExecution
+
+@[implemented_by enableInitializersImpl]
+private opaque ensureInitializersEnabled : IO Unit
+
+/-- Elaborate a Lean source string using Lean's own frontend (`Parser.parseHeader`,
+`Elab.processHeader`, and `Elab.IO.processCommands`), preserving the complete `Environment`,
+parsed command `Syntax`, `InfoTree`s, `MessageLog`, and `ModuleRefs`. -/
+def elaborateSource (filePath : System.FilePath) (moduleName : Name) (content : String)
+    (baseOpts : Options := {}) : IO ElaboratedFile := do
+  let inputCtx := Parser.mkInputContext content filePath.toString
+  let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
+  let opts := baseOpts
+    |>.setBool `Elab.async false
+    |>.setBool `linter.unusedVariables false
+  ensureInitializersEnabled
+  let (headerEnv, messages) ← Elab.processHeader headerStx opts messages inputCtx (mainModule := moduleName)
+  let cmdState := Command.mkState headerEnv messages opts
+  let cmdState := { cmdState with infoState.enabled := true }
+  let frontState ← Elab.IO.processCommands inputCtx parserState cmdState
+  let finalCmdState := frontState.commandState
+  let trees := finalCmdState.infoState.trees.toArray
+  let moduleRefs := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := true)
+  let imports := Elab.headerToImports headerStx (includeInit := false)
+  return {
+    filePath
+    moduleName
+    content
+    fileMap := inputCtx.fileMap
+    headerStx := headerStx.raw
+    imports
+    commands := frontState.commands
+    headerEnv
+    env := finalCmdState.env
+    infoTrees := trees
+    messages := finalCmdState.messages
+    hasErrors := finalCmdState.messages.hasErrors
+    moduleRefs
+  }
+
+/-- Re-elaborate a source string whose `import` header has NOT changed, reusing `headerEnv`
+to skip `importModules` (much faster and avoids repeated `.olean` mmaps). -/
+def elaborateSourceWithEnv (filePath : System.FilePath) (moduleName : Name) (content : String)
+    (headerEnv : Environment) (baseOpts : Options := {}) : IO ElaboratedFile := do
+  let inputCtx := Parser.mkInputContext content filePath.toString
+  let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
+  let opts := baseOpts
+    |>.setBool `Elab.async false
+    |>.setBool `linter.unusedVariables false
+  let cmdState := Command.mkState headerEnv messages opts
+  let cmdState := { cmdState with infoState.enabled := true }
+  let frontState ← Elab.IO.processCommands inputCtx parserState cmdState
+  let finalCmdState := frontState.commandState
+  let trees := finalCmdState.infoState.trees.toArray
+  let moduleRefs := Lean.Server.findModuleRefs inputCtx.fileMap trees (localVars := true)
+  let imports := Elab.headerToImports headerStx (includeInit := false)
+  return {
+    filePath
+    moduleName
+    content
+    fileMap := inputCtx.fileMap
+    headerStx := headerStx.raw
+    imports
+    commands := frontState.commands
+    headerEnv
+    env := finalCmdState.env
+    infoTrees := trees
+    messages := finalCmdState.messages
+    hasErrors := finalCmdState.messages.hasErrors
+    moduleRefs
+  }
+
+/-- Encode `Options` into CLI args (`--opt <tag>:<name>=<val>`) for `--internal-check` workers. -/
+def encodeOptionsArgs (opts : Options) : Array String := Id.run do
+  let mut out : Array String := #[]
+  for (k, v) in opts do
+    match v with
+    | .ofBool b   => out := out.push "--opt" |>.push s!"b:{k}={if b then "1" else "0"}"
+    | .ofNat n    => out := out.push "--opt" |>.push s!"n:{k}={n}"
+    | .ofInt i    => out := out.push "--opt" |>.push s!"i:{k}={i}"
+    | .ofString s => out := out.push "--opt" |>.push s!"s:{k}={s}"
+    | .ofName n   => out := out.push "--opt" |>.push s!"m:{k}={n}"
+    | .ofSyntax _ => pure ()
+  return out
+
+/-- Decode `--opt <tag>:<name>=<val>` CLI args back into `Options`. -/
+def decodeOptionsArgs : List String → Options
+  | "--opt" :: spec :: rest =>
+    let opts := decodeOptionsArgs rest
+    let parts := spec.splitOn "="
+    match parts with
+    | lhs :: rhsParts =>
+      let rhs := "=".intercalate rhsParts
+      let lhsParts := lhs.splitOn ":"
+      match lhsParts with
+      | [tag, keyStr] =>
+        let k := keyStr.toName
+        match tag with
+        | "b" => opts.insert k (DataValue.ofBool (rhs == "1"))
+        | "n" => match rhs.toNat? with | some n => opts.insert k (DataValue.ofNat n) | none => opts
+        | "i" => match rhs.toInt? with | some i => opts.insert k (DataValue.ofInt i) | none => opts
+        | "s" => opts.insert k (DataValue.ofString rhs)
+        | "m" => opts.insert k (DataValue.ofName rhs.toName)
+        | _ => opts
+      | _ => opts
+    | _ => opts
+  | _ :: rest => decodeOptionsArgs rest
+  | [] => Options.empty
+
+/-- Worker entry point for `--internal-check`: elaborates a single file in an isolated
+    process (so Lean's imported `CompactedRegion`s are reclaimed by the OS on exit),
+    optionally writes its `.olean*`/`.ir*` artifacts to `stageOleanPath`, and exits 0 iff
+    elaboration produced zero errors. -/
+def runInternalCheck (args : List String) : IO UInt32 := do
+  match args with
+  | modStr :: tmpPathStr :: origPathStr :: stagePathStr :: rest =>
+    let spStr := (← IO.getEnv "LEAN_PATH").getD ""
+    if spStr.isEmpty then
+      initDefaultSearchPath
+    else
+      Lean.searchPathRef.set (System.SearchPath.parse spStr)
+    let opts := decodeOptionsArgs rest
+    let content ← IO.FS.readFile (System.FilePath.mk tmpPathStr)
+    let ef ← elaborateSource (System.FilePath.mk origPathStr) modStr.toName content opts
+    if ef.hasErrors then
+      for msg in ef.messages.toList do
+        if msg.severity == .error then
+          IO.eprintln (← msg.toString)
+      return 1
+    if !stagePathStr.isEmpty then
+      let outPath := System.FilePath.mk stagePathStr
+      if let some parent := outPath.parent then
+        IO.FS.createDirAll parent
+      for p in #[outPath,
+                 System.FilePath.mk (outPath.toString ++ ".server"),
+                 System.FilePath.mk (outPath.toString ++ ".private"),
+                 outPath.withExtension "ir",
+                 outPath.withExtension "ir.sig"] do
+        try IO.FS.removeFile p catch _ => pure ()
+      Lean.writeModule ef.env outPath (writeIR := true)
+    return 0
+  | _ =>
+    IO.eprintln "usage: --internal-check <modName> <tmpPath> <origPath> <stagePath> [--opt ...]"
+    return 2
+
+/-- Elaborate `content` (and optionally write staged module artifacts to `stageOleanPath?`)
+    in an isolated child process so the parent process retains zero `CompactedRegion` memory.
+    Pass `searchPath?` and a unique `tag` when calling concurrently from parallel workers. -/
+def checkSourceSubprocess (filePath : System.FilePath) (moduleName : Name) (content : String)
+    (baseOpts : Options := {}) (stageOleanPath? : Option System.FilePath := none)
+    (searchPath? : Option SearchPath := none) (tag : String := "") :
+    IO (Bool × Array String) := do
+  let exePath ← IO.appPath
+  let pid ← IO.Process.getPID
+  let ts ← IO.monoNanosNow
+  let suffix := if tag.isEmpty then "" else s!"-{tag}"
+  let tmpFile := System.FilePath.mk s!"/tmp/lean-simplify-chk-{pid}-{ts}{suffix}.lean"
+  IO.FS.writeFile tmpFile content
+  try
+    let sp ← match searchPath? with
+      | some s => pure s
+      | none => Lean.searchPathRef.get
+    let stageArg := match stageOleanPath? with | some p => p.toString | none => ""
+    let cmdArgs := #[
+      "--internal-check",
+      moduleName.toString,
+      tmpFile.toString,
+      filePath.toString,
+      stageArg
+    ] ++ encodeOptionsArgs baseOpts
+    let out ← IO.Process.output {
+      cmd := exePath.toString
+      args := cmdArgs
+      env := #[("LEAN_PATH", some (System.SearchPath.toString sp))]
+    }
+    if out.exitCode == 0 then
+      return (true, #[])
+    else
+      let errText := out.stderr.trimAscii.toString
+      let errs := if errText.isEmpty then #[s!"verification subprocess failed (exit {out.exitCode})"]
+                  else errText.splitOn "\n" |>.toArray
+      return (false, errs)
+  finally
+    try IO.FS.removeFile tmpFile catch _ => pure ()
+
+/-- Quick soundness check: does `content` elaborate cleanly with zero errors?
+When `headerEnv?` is `some env`, skips `processHeader`/`importModules` (use only when
+imports have not changed). When `headerEnv?` is `none`, runs in an isolated subprocess
+so imported `CompactedRegion`s are immediately reclaimed by the OS. -/
+def checkSource (filePath : System.FilePath) (moduleName : Name) (content : String)
+    (baseOpts : Options := {}) (headerEnv? : Option Environment := none) :
+    IO (Bool × Array String) := do
+  match headerEnv? with
+  | some hEnv =>
+    let ef ← elaborateSourceWithEnv filePath moduleName content hEnv baseOpts
+    if !ef.hasErrors then
+      return (true, #[])
+    let mut errs : Array String := #[]
+    for msg in ef.messages.toList do
+      if msg.severity == .error then
+        errs := errs.push (← msg.toString)
+    return (false, errs)
+  | none =>
+    checkSourceSubprocess filePath moduleName content baseOpts none
+
+end LeanSimplify

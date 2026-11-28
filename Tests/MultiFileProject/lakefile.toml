@@ -1,0 +1,6 @@
+name = "multi-test"
+version = "0.1.0"
+defaultTargets = ["MultiTest"]
+
+[[lean_lib]]
+name = "MultiTest"

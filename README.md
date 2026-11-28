@@ -1,0 +1,84 @@
+# lean-simplify
+
+A mechanical source-to-source simplifier for Lean 4 proofs, implemented in Lean 4 using the Lean frontend and Lake APIs.
+
+## Features
+
+`lean-simplify` parses and elaborates Lean 4 files (standalone or inside a Lake workspace), applies semantics-preserving mechanical simplifications, verifies edits against the Lean elaborator, and iterates to a two-level fixpoint across files in parallel.
+
+### Simplification Passes
+
+All passes are enabled by default and can be individually toggled via `--<pass>` / `--no-<pass>`, `--all` / `--no-all`, `--enable=...`, or `--disable=...`:
+
+| Pass | Scope | Description |
+|---|---|---|
+| `reduce-expr` | Local | Beta/iota/delta reduction: `(fun x => e) a`, `⟨a, b⟩.1`, `by exact e`, `by simpa using h` |
+| `drop-type-ascriptions` | Local | Drop redundant `: T` type annotations on `have`/`let`/`obtain` bindings |
+| `inline-local` | Local | Zeta-reduce single-use local `have`/`let` bindings |
+| `dead-locals` | Local | Remove unused local `have`/`let`, `have _ := _`, unused `simp` args, and unused `classical` |
+| `unused-instances` | Project | Remove unused `[Inst]` typeclass instances (or insert `omit [Inst] in`) |
+| `unused-hypotheses` | Project | Delete unused `Prop` hypotheses `(h : P)` and update call sites |
+| `unused-args` | Project | Delete unused value/data arguments `(x : α)` / `{x : α}` and update call sites |
+| `inline-single-use` | Project | Inline non-recursive definitions/lemmas that are used strictly once |
+| `dead-fields` | Project | Remove unread structure fields and their structure-literal initializers |
+| `dead-decls` | Project | Remove unreferenced declarations (`private` by default; public with `--roots` / `--allow-dead-public`) |
+| `dead-imports` | Local | Remove unused `import` statements based on elaborated environment dependencies |
+
+### Architecture
+
+- **Two-level fixpoint**:
+  - **Inner (per-file) fixpoint**: Runs local passes (`reduce-expr`, `drop-type-ascriptions`, `inline-local`, `dead-locals`) to convergence up to `--max-local-iters <N>` (default `3`) while the file's `headerEnv` is hot, staging `.olean`s at most once per outer iteration.
+  - **Outer (project-wide) fixpoint**: Runs cross-file passes (`unused-binders`, `inline-single-use`, `dead-fields`, `dead-decls`) and `dead-imports` up to `--max-iters <N>` (default `3`), tracking dirty files so converged files are skipped on subsequent iterations.
+- **DAG-parallel file processing**: Schedules independent files concurrently (`-j` / `--jobs <N>`, default auto up to 4) respecting intra-project import dependencies.
+- **Subprocess isolation**: Multi-file local and project workers run in isolated child processes so Lean's imported `CompactedRegion` memory is reclaimed between phases.
+- **Elaborator verification**: Edits are verified by default (using bisection to isolate and revert only breaking edits) and can be disabled with `--no-verify`.
+
+## Building
+
+Requires a Lean 4 toolchain matching `lean-toolchain` (`leanprover/lean4:v4.37.0-rc1`):
+
+```bash
+lake build
+```
+
+The binary is built at `.lake/build/bin/lean-simplify`.
+
+## Usage
+
+```bash
+# Dry-run with unified diff on a single file
+.lake/build/bin/lean-simplify --diff Tests/SingleFile.lean
+
+# Simplify a Lake project in place with 4 workers
+.lake/build/bin/lean-simplify --project /path/to/project -j 4 --in-place
+
+# Run only local passes and dead-import removal
+.lake/build/bin/lean-simplify --no-all --enable=reduce-expr,drop-type-ascriptions,inline-local,dead-locals,dead-imports --diff src/
+
+# List all passes and CLI flags
+.lake/build/bin/lean-simplify --help
+```
+
+### Key Options
+
+- `-i, --in-place`: Write simplified files back to disk
+- `--dry-run`: Analyze and report edits without writing files (default without `-i`)
+- `--diff`: Print unified diffs for changed files
+- `--project <DIR>`: Path to a Lake workspace root
+- `--verify` / `--no-verify`: Re-elaborate after edits and revert breaking changes (default: on)
+- `--max-iters <N>`: Maximum outer (project-wide) fixpoint iterations (default: `3`)
+- `--max-local-iters <N>`: Maximum inner (per-file local) fixpoint iterations per outer iteration (default: `3`)
+- `-j, --jobs <N>`: Max parallel file workers across the import DAG (default: auto up to 4; `1` = sequential)
+- `--roots <m1,m2,...>`: Root modules/declarations whose public items are kept alive by `dead-decls`
+- `--allow-dead-public` / `--allow-inline-public`: Allow `dead-decls` / `inline-single-use` on non-private declarations
+- `-v, --verbose`: Log per-pass edits and verification reverts
+
+## Tests
+
+```bash
+# Single-file test
+.lake/build/bin/lean-simplify --verbose --diff Tests/SingleFile.lean
+
+# Multi-file Lake project test
+(cd Tests/MultiFileProject && lake build && ../../.lake/build/bin/lean-simplify --verbose --diff --roots MultiTest.Main MultiTest)
+```

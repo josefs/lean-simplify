@@ -1,0 +1,11 @@
+name = "lean-simplify"
+version = "0.1.0"
+defaultTargets = ["lean-simplify"]
+
+[[lean_lib]]
+name = "LeanSimplify"
+
+[[lean_exe]]
+name = "lean-simplify"
+root = "Main"
+supportInterpreter = true
