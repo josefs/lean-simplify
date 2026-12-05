@@ -89,8 +89,11 @@ private partial def extractImportNodes (headerStx : Syntax) : Array (Name × Syn
       s.getArgs.foldl (fun a c => visit c a) acc
   visit headerStx #[]
 
-/-- Run the dead-imports pass on a single elaborated file. -/
-def deadImports (ef : ElaboratedFile) : Array TextEdit := Id.run do
+/-- Run the dead-imports pass on a single elaborated file. When `allowShrink` is false (the module
+    is imported elsewhere in the project or is a library root), only imports already covered by
+    another direct import are removed, so the module's transitive import closure is unchanged and
+    downstream modules cannot break. -/
+def deadImports (ef : ElaboratedFile) (allowShrink : Bool := true) : Array TextEdit := Id.run do
   let importNodes := extractImportNodes ef.headerStx
   if importNodes.isEmpty then return #[]
 
@@ -118,7 +121,11 @@ def deadImports (ef : ElaboratedFile) : Array TextEdit := Id.run do
         if !coveredByOther then
           uniquelyProvidesNeeded := true
           break
-    if !uniquelyProvidesNeeded then
+    let redundant := Id.run do
+      for j in [:closures.size] do
+        if j != i && closures[j]!.2.2.contains modName then return true
+      return false
+    if !uniquelyProvidesNeeded && (allowShrink || redundant) then
       if let some (sPos, ePos) := stxRange? stx then
         let (ls, le) := expandToFullLines ef.content sPos ePos
         edits := edits.push {

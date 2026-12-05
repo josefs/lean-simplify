@@ -70,30 +70,46 @@ def loadLakeWorkspace (wsDir : System.FilePath) : IO WorkspaceCtx := do
   | .error _ =>
     throw <| IO.userError s!"failed to load Lake workspace at {absDir}"
 
-/-- Discover all `.lean` source files belonging to the root package of a Lake workspace. -/
-def workspaceLeanFiles (wsCtx : WorkspaceCtx) : IO (Array (System.FilePath × Name)) := do
-  let ws := wsCtx.workspace
-  let pkg := ws.root
-  let mut seen : Std.HashSet String := {}
-  let mut result : Array (System.FilePath × Name) := #[]
+/-- Parse the module names imported by `content` (header only, no elaboration). -/
+def parseImportNames (filePath : System.FilePath) (content : String) : IO (Array Name) := do
+  let inputCtx := Parser.mkInputContext content filePath.toString
+  let (header, _, _) ← Parser.parseHeader inputCtx
+  let imps := Elab.headerToImports header (includeInit := false)
+  return imps.map (·.module)
+
+/-- Discover all `.lean` source files belonging to the root package of a Lake workspace:
+    the modules matched by each library's globs and each executable root, plus every root-package
+    module transitively imported by them (Lake's default glob only matches a library's roots). -/
+partial def workspaceLeanFiles (wsCtx : WorkspaceCtx) : IO (Array (System.FilePath × Name)) := do
+  let pkg := wsCtx.workspace.root
+  let mut queue : Array Lake.Module := #[]
   for lib in pkg.leanLibs do
-    let mods ← lib.getModuleArray
-    for m in mods do
-      let p := m.leanFile
-      if ← p.pathExists then
-        let rp := (← IO.FS.realPath p).toString
-        if !seen.contains rp then
-          seen := seen.insert rp
-          result := result.push (p, m.name)
+    queue := queue ++ (← lib.getModuleArray)
   for exe in pkg.leanExes do
-    let m := exe.root
+    queue := queue.push exe.root
+  let mut seenMods : Std.HashSet Name := {}
+  let mut seenPaths : Std.HashSet String := {}
+  let mut result : Array (System.FilePath × Name) := #[]
+  while h : queue.size > 0 do
+    let m := queue[queue.size - 1]
+    queue := queue.pop
+    if seenMods.contains m.name then continue
+    seenMods := seenMods.insert m.name
     let p := m.leanFile
-    if ← p.pathExists then
-      let rp := (← IO.FS.realPath p).toString
-      if !seen.contains rp then
-        seen := seen.insert rp
-        result := result.push (p, m.name)
+    unless ← p.pathExists do continue
+    let rp := (← IO.FS.realPath p).toString
+    if seenPaths.contains rp then continue
+    seenPaths := seenPaths.insert rp
+    result := result.push (p, m.name)
+    for imp in ← parseImportNames p (← IO.FS.readFile p) do
+      if !seenMods.contains imp then
+        if let some im := pkg.findModule? imp then
+          queue := queue.push im
   return result
+
+/-- Root module names of the root package's libraries (their public entry points). -/
+def workspaceLibRoots (wsCtx : WorkspaceCtx) : Array Name :=
+  wsCtx.workspace.root.leanLibs.foldl (fun acc lib => acc ++ lib.roots) #[]
 
 /-- Infer a Lean module name for `filePath` (using the Lake workspace if available). -/
 def inferModuleName (wsCtx? : Option WorkspaceCtx) (filePath : System.FilePath) : IO Name := do
@@ -152,6 +168,10 @@ where
     else
       return #[]
 
+/-- Internal per-file option (never passed to Lean) marking a module whose transitive import
+    closure must be preserved because other modules import it or it is a library root. -/
+def protectImportsKey : Name := `leanSimplify.protectImportClosure
+
 private unsafe def enableInitializersImpl : IO Unit :=
   Lean.enableInitializersExecution
 
@@ -165,7 +185,7 @@ def elaborateSource (filePath : System.FilePath) (moduleName : Name) (content : 
     (baseOpts : Options := {}) : IO ElaboratedFile := do
   let inputCtx := Parser.mkInputContext content filePath.toString
   let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts := baseOpts
+  let opts := baseOpts.erase protectImportsKey
     |>.setBool `Elab.async false
     |>.setBool `linter.unusedVariables false
   ensureInitializersEnabled
@@ -199,7 +219,7 @@ def elaborateSourceWithEnv (filePath : System.FilePath) (moduleName : Name) (con
     (headerEnv : Environment) (baseOpts : Options := {}) : IO ElaboratedFile := do
   let inputCtx := Parser.mkInputContext content filePath.toString
   let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts := baseOpts
+  let opts := baseOpts.erase protectImportsKey
     |>.setBool `Elab.async false
     |>.setBool `linter.unusedVariables false
   let cmdState := Command.mkState headerEnv messages opts

@@ -57,12 +57,6 @@ private def moduleOleanRelPath (modName : Name) : System.FilePath :=
 
 /-- Parse just the header imports of a source string to sort files topologically
     (imported modules before importing modules). -/
-private def parseImportNames (filePath : System.FilePath) (content : String) : IO (Array Name) := do
-  let inputCtx := Parser.mkInputContext content filePath.toString
-  let (header, _, _) ← Parser.parseHeader inputCtx
-  let imps := Elab.headerToImports header (includeInit := false)
-  return imps.map (·.module)
-
 private partial def topoVisit (deps : Array (Array Nat)) (u : Nat)
     (st : Array UInt8) (ord : Array Nat) : Array UInt8 × Array Nat :=
   if st[u]! != 0 then (st, ord)
@@ -559,7 +553,7 @@ def runInternalLocal (args : List String) : IO UInt32 := do
           break
 
     if doDeadImp then
-      let rawEdits := Passes.deadImports ef
+      let rawEdits := Passes.deadImports ef (allowShrink := !opts.getBool protectImportsKey)
       if !rawEdits.isEmpty then
         let (newContent, accepted, rev) ←
           verifyAndFilterIndependentEdits cfg fp modName curContent rawEdits opts none
@@ -970,7 +964,7 @@ def runInternalProject (args : List String) : IO UInt32 := do
             overlayDirtyRef.set true
         else if h : i < elabFiles.size then
           let ef := elabFiles[i]
-          let rawEdits := Passes.deadImports ef
+          let rawEdits := Passes.deadImports ef (allowShrink := !opts.getBool protectImportsKey)
           if !rawEdits.isEmpty then
             let (newContent, accepted, rev) ←
               verifyAndFilterIndependentEdits cfg fp modName content rawEdits opts none
@@ -1130,9 +1124,23 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
   -- Store original contents and per-file Lake options
   let mut originals : Std.HashMap System.FilePath String := {}
   let mut fileOpts : Std.HashMap System.FilePath Options := {}
+  -- Modules whose transitive import closure `dead-imports` must preserve: anything imported by
+  -- another project module (or target) and every library root.
+  let mut protectedMods : Std.HashSet Name := {}
+  if let some ws := ws? then
+    for r in workspaceLibRoots ws do
+      protectedMods := protectedMods.insert r
+    for (fp, _) in ← workspaceLeanFiles ws do
+      for imp in ← parseImportNames fp (← IO.FS.readFile fp) do
+        protectedMods := protectedMods.insert imp
   for (fp, _, content) in sortedEntries do
+    for imp in ← parseImportNames fp content do
+      protectedMods := protectedMods.insert imp
+  for (fp, modName, content) in sortedEntries do
     originals := originals.insert fp content
-    fileOpts := fileOpts.insert fp (← moduleLeanOptions ws? fp)
+    let opts ← moduleLeanOptions ws? fp
+    let opts := if protectedMods.contains modName then opts.setBool protectImportsKey true else opts
+    fileOpts := fileOpts.insert fp opts
 
   let mut curEntries := sortedEntries
   let mut allApplied : Std.HashMap System.FilePath (Array TextEdit) := {}
@@ -1617,7 +1625,7 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
                   hadInitialErrorsRef.modify (·.insert fp)
                 nextEntries := nextEntries.push (fp, modName, content)
                 continue
-              let rawEdits := Passes.deadImports ef
+              let rawEdits := Passes.deadImports ef (allowShrink := !opts.getBool protectImportsKey)
               if rawEdits.isEmpty then
                 nextEntries := nextEntries.push (fp, modName, content)
               else
