@@ -367,30 +367,108 @@ private partial def acceptSubset
   else
     return (accR, revL + revR + accL.size)
 
-/-- Verify a batch of independent single-file edits, using binary-search bisection
-    to keep all valid edits and drop any individual edit that causes an elaboration error. -/
-private def verifyAndFilterIndependentEdits
+/-- Map a byte offset in `applyEdits original applied` back to the corresponding offset in
+    `original` (`applied` must be sorted and non-overlapping, as returned by `applyEdits`). -/
+private def trialToOriginal (applied : Array TextEdit) (o : Nat) : Nat := Id.run do
+  let mut shift : Int := 0
+  for e in applied do
+    let tStart : Int := e.startPos.byteIdx + shift
+    if (o : Int) < tStart then return ((o : Int) - shift).toNat
+    if (o : Int) < tStart + e.replacement.utf8ByteSize then return e.startPos.byteIdx
+    shift := shift + e.replacement.utf8ByteSize - (e.endPos.byteIdx - e.startPos.byteIdx : Nat)
+  return ((o : Int) - shift).toNat
+
+/-- Index of the command (by start offset) containing byte offset `o`. -/
+private def commandIndexOf (cmdStarts : Array Nat) (o : Nat) : Nat := Id.run do
+  let mut lo := 0
+  let mut hi := cmdStarts.size
+  while lo + 1 < hi do
+    let mid := (lo + hi) / 2
+    if cmdStarts[mid]! ≤ o then lo := mid else hi := mid
+  return lo
+
+/-- Bisect candidate edit units (each applied atomically) for all commands at once.
+
+    Local edits preserve the statements of public declarations, so an error in one command is
+    almost always caused by edits inside that command. Each elaboration therefore tests one
+    pending subset per command and attributes errors (and statement changes) back to commands,
+    letting every failing command bisect concurrently: the number of full-file elaborations is
+    bounded by the worst single command rather than the whole file.
+
+    Returns `none` when errors cannot be attributed to a command under test (e.g. an edited
+    definition body breaks a later proof), in which case the caller falls back to global
+    bisection. The returned set is always verified as a whole. -/
+private def localizedAccept
     (cfg : CliConfig) (fp : System.FilePath) (modName : Name) (original : String)
-    (edits : Array TextEdit) (baseOpts : Options) (headerEnv? : Option Environment := none) :
-    IO (String × Array TextEdit × Nat) := do
-  if edits.isEmpty then
-    return (original, #[], 0)
-  if !cfg.verify then
-    let (updated, applied) := applyEdits original edits
-    return (updated, applied, 0)
-
-  let (allUpdated, allApplied) := applyEdits original edits
-  if allApplied.isEmpty then
-    return (original, #[], 0)
-  let (ok, _) ← checkSource fp modName allUpdated baseOpts headerEnv?
-  if ok then
-    return (allUpdated, allApplied, 0)
-
-  let (accepted, reverted) ← acceptSubset cfg fp modName original baseOpts headerEnv? allApplied
-  if accepted.isEmpty then
-    return (original, #[], reverted)
-  let (finalContent, finalApplied) := applyEdits original accepted
-  return (finalContent, finalApplied, reverted)
+    (baseOpts : Options) (hEnv : Environment) (baseEnv : Environment) (cmdStarts : Array Nat)
+    (units : Array (Array TextEdit)) : IO (Option (Array (Array TextEdit) × Nat)) := do
+  if cmdStarts.isEmpty then return none
+  let groupOf (u : Array TextEdit) : Nat := commandIndexOf cmdStarts u[0]!.startPos.byteIdx
+  let mut work : Std.HashMap Nat (List (Array (Array TextEdit))) := {}
+  for u in units do
+    let g := groupOf u
+    work := work.insert g [((work.getD g []).headD #[]).push u]
+  let mut acc : Std.HashMap Nat (Array (Array TextEdit)) := {}
+  let mut reverted := 0
+  let mut lastTrialComplete := false
+  let debug := (← IO.getEnv "LEAN_SIMPLIFY_DEBUG").isSome
+  let t0 ← IO.monoMsNow
+  if debug then IO.eprintln s!"  [localized] {fp}: {units.size} unit(s) in {work.size} command(s)"
+  repeat
+    let mut testing : Std.HashMap Nat (Array (Array TextEdit)) := {}
+    for (g, stack) in work.toList do
+      if let s :: rest := stack then
+        testing := testing.insert g s
+        work := work.insert g rest
+    if testing.isEmpty then break
+    let mut flat : Array TextEdit := #[]
+    for (_, us) in acc.toList ++ testing.toList do
+      for u in us do flat := flat ++ u
+    let (trial, applied) := applyEdits original flat
+    if applied.size != flat.size then return none
+    let ef ← elaborateSourceWithEnv fp modName trial hEnv baseOpts
+    let toGroup (p : Position) : Nat :=
+      commandIndexOf cmdStarts (trialToOriginal applied (ef.fileMap.ofPosition p).byteIdx)
+    let mut bad : Std.HashMap Nat (Array String) := {}
+    for msg in ef.messages.toList do
+      if msg.severity == .error then
+        let g := toGroup msg.pos
+        bad := bad.insert g ((bad.getD g #[]).push (← msg.toString))
+    if !ef.hasErrors then
+      match interfaceChangePositions? baseEnv ef.env with
+      | none =>
+        if debug then IO.eprintln s!"  [localized] fallback: unattributable interface change"
+        return none
+      | some ps =>
+        for p in ps do
+          let g := toGroup p
+          bad := bad.insert g ((bad.getD g #[]).push "edit changes the statement of a public declaration")
+    if debug then
+      IO.eprintln s!"  [localized] round: testing {testing.size}, bad {bad.size}, {(← IO.monoMsNow) - t0}ms"
+    if bad.toList.any (fun (g, _) => !testing.contains g) then
+      if debug then IO.eprintln s!"  [localized] fallback: error outside tested commands"
+      return none
+    for (g, s) in testing.toList do
+      if let some errs := bad[g]? then
+        if s.size == 1 then
+          reverted := reverted + 1
+          if cfg.verbose then
+            let e := s[0]![0]!
+            IO.eprintln s!"  [revert] {fp}: {e.pass}: {e.description}"
+            for err in errs do
+              IO.eprintln s!"    error: {err.trimAscii}"
+        else
+          let mid := s.size / 2
+          work := work.insert g (s.extract 0 mid :: s.extract mid s.size :: work.getD g [])
+      else
+        acc := acc.insert g ((acc.getD g #[]) ++ s)
+    lastTrialComplete := bad.isEmpty && work.toList.all (·.2.isEmpty)
+  let accepted := acc.toList.foldl (fun a (_, us) => a ++ us) #[]
+  if accepted.isEmpty || lastTrialComplete then
+    return some (accepted, reverted)
+  let (trial, _) := applyEdits original (accepted.foldl (· ++ ·) #[])
+  let (ok, _) ← checkSource fp modName trial baseOpts (some hEnv)
+  return if ok then some (accepted, reverted) else none
 
 private def flattenPairs (pairs : Array (TextEdit × TextEdit)) : Array TextEdit := Id.run do
   let mut out : Array TextEdit := Array.mkEmpty (pairs.size * 2)
@@ -437,30 +515,111 @@ private partial def acceptPairSubset
   else
     return (accR, revL + revR + accL.size)
 
-/-- Verify a batch of paired edits (like `inline-local` where `[delete, replace]` must stay atomic),
-    using binary-search bisection over pairs so large files verify in O(k log n) instead of O(n). -/
+/-- Start offset of the body (`:= ...`, `| ...` or `where ...`) of a theorem, lemma or example
+    command. Edits inside such a body cannot affect any other command, since later commands only
+    see the (preserved) statement. -/
+private def proofBodyStart? (cmd : Syntax) : Option Nat := do
+  if cmd.isOfKind ``Lean.Parser.Command.mutual then none
+  let isProof := (cmd.find? fun s =>
+    s.isOfKind ``Lean.Parser.Command.theorem || s.isOfKind ``Lean.Parser.Command.example ||
+    s.getKind.components.getLast? == some `lemma).isSome
+  if !isProof then none
+  let v ← cmd.find? fun s =>
+    s.isOfKind ``Lean.Parser.Command.declValSimple || s.isOfKind ``Lean.Parser.Command.declValEqns ||
+    s.isOfKind ``Lean.Parser.Command.whereStructInst
+  return (← v.getPos?).byteIdx
+
+/-- Translate an offset in the source *before* `applied` (sorted, non-overlapping) to the source
+    after applying them. Offsets must not fall strictly inside an applied edit. -/
+private def rebasePos (applied : Array TextEdit) (p : Nat) : Nat := Id.run do
+  let mut shift : Int := 0
+  for e in applied do
+    if e.endPos.byteIdx ≤ p then
+      shift := shift + e.replacement.utf8ByteSize - (e.endPos.byteIdx - e.startPos.byteIdx : Nat)
+  return ((p : Int) + shift).toNat
+
+private def rebaseEdit (applied : Array TextEdit) (e : TextEdit) : TextEdit :=
+  { e with startPos := ⟨rebasePos applied e.startPos.byteIdx⟩
+           endPos := ⟨rebasePos applied e.endPos.byteIdx⟩ }
+
+/-- Verify edit units (each kept or dropped atomically; all units have the same size, 1 or 2)
+    against `original`, returning the new source, the accepted edits and the revert count.
+
+    When the current elaboration `curEf?` is available, units confined to theorem/lemma/example
+    bodies are verified with `localizedAccept` (all commands bisected concurrently); the other
+    units, which may affect later commands, are verified first with global bisection. -/
+private def verifyUnits
+    (cfg : CliConfig) (fp : System.FilePath) (modName : Name) (original : String)
+    (units : Array (Array TextEdit)) (baseOpts : Options) (headerEnv? : Option Environment)
+    (curEf? : Option ElaboratedFile) : IO (String × Array TextEdit × Nat) := do
+  let flatten (us : Array (Array TextEdit)) := us.foldl (· ++ ·) #[]
+  let globalAccept (src : String) (us : Array (Array TextEdit)) :
+      IO (Array (Array TextEdit) × Nat) := do
+    if us.isEmpty then return (#[], 0)
+    if us.all (·.size == 1) then
+      let (acc, rev) ← acceptSubset cfg fp modName src baseOpts headerEnv? (us.map (·[0]!))
+      return (acc.map (#[·]), rev)
+    let (acc, rev) ← acceptPairSubset cfg fp modName src baseOpts headerEnv?
+      (us.map fun u => (u[0]!, u[1]!))
+    return (acc.map fun (a, b) => #[a, b], rev)
+  if units.isEmpty then return (original, #[], 0)
+  if !cfg.verify then
+    let (updated, applied) := applyEdits original (flatten units)
+    return (updated, applied, 0)
+  match headerEnv?, curEf? with
+  | some hEnv, some curEf =>
+    let cmdStarts := curEf.commands.map (fun c => (c.getPos?.getD ⟨0⟩).byteIdx)
+    if !cmdStarts.isEmpty then
+      let (allUpdated, allApplied) := applyEdits original (flatten units)
+      if allApplied.size == (flatten units).size then
+        let (ok, _) ← checkSource fp modName allUpdated baseOpts headerEnv?
+        if ok then return (allUpdated, allApplied, 0)
+      let bodyStarts := curEf.commands.map proofBodyStart?
+      let contained (u : Array TextEdit) : Bool :=
+        let i := commandIndexOf cmdStarts u[0]!.startPos.byteIdx
+        u.all fun e =>
+          commandIndexOf cmdStarts e.startPos.byteIdx == i &&
+          match bodyStarts[i]! with
+          | some b => b ≤ e.startPos.byteIdx
+          | none => false
+      let (loc, glob) := units.partition contained
+      let (globAcc, rev1) ← globalAccept original glob
+      let (src1, globApplied) := applyEdits original (flatten globAcc)
+      let loc := loc.map (·.map (rebaseEdit globApplied))
+      let (locAcc, rev2) ←
+        match ← localizedAccept cfg fp modName src1 baseOpts hEnv curEf.env
+            (cmdStarts.map (rebasePos globApplied)) loc with
+        | some r => pure r
+        | none => globalAccept src1 loc
+      let (final, locApplied) := applyEdits src1 (flatten locAcc)
+      return (final, globApplied ++ locApplied, rev1 + rev2)
+  | _, _ => pure ()
+  let (acc, rev) ← globalAccept original units
+  let (final, applied) := applyEdits original (flatten acc)
+  return (final, applied, rev)
+
+/-- Verify a batch of independent single-file edits, keeping all valid edits and dropping any
+    individual edit that causes an elaboration error. -/
+private def verifyAndFilterIndependentEdits
+    (cfg : CliConfig) (fp : System.FilePath) (modName : Name) (original : String)
+    (edits : Array TextEdit) (baseOpts : Options) (headerEnv? : Option Environment := none)
+    (curEf? : Option ElaboratedFile := none) :
+    IO (String × Array TextEdit × Nat) := do
+  let (_, applied) := applyEdits original edits
+  verifyUnits cfg fp modName original (applied.map (#[·])) baseOpts headerEnv? curEf?
+
+/-- Verify a batch of paired edits (like `inline-local` where `[delete, replace]` must stay atomic). -/
 private def verifyAndFilterPairedEdits
     (cfg : CliConfig) (fp : System.FilePath) (modName : Name) (original : String)
-    (edits : Array TextEdit) (baseOpts : Options) (headerEnv? : Option Environment := none) :
+    (edits : Array TextEdit) (baseOpts : Options) (headerEnv? : Option Environment := none)
+    (curEf? : Option ElaboratedFile := none) :
     IO (String × Array TextEdit × Nat) := do
-  if edits.isEmpty then return (original, #[], 0)
-  -- Group into consecutive non-overlapping pairs `[e0, e1]`
-  let mut pairs : Array (TextEdit × TextEdit) := #[]
+  let mut pairs : Array (Array TextEdit) := #[]
   let mut i := 0
   while i + 1 < edits.size do
-    pairs := pairs.push (edits[i]!, edits[i + 1]!)
+    pairs := pairs.push #[edits[i]!, edits[i + 1]!]
     i := i + 2
-  if pairs.isEmpty then return (original, #[], 0)
-
-  if !cfg.verify then
-    let (updated, applied) := applyEdits original (flattenPairs pairs)
-    return (updated, applied, 0)
-
-  let (acceptedPairs, reverted) ← acceptPairSubset cfg fp modName original baseOpts headerEnv? pairs
-  if acceptedPairs.isEmpty then
-    return (original, #[], reverted)
-  let (finalSrc, finalApplied) := applyEdits original (flattenPairs acceptedPairs)
-  return (finalSrc, finalApplied, reverted)
+  verifyUnits cfg fp modName original pairs baseOpts headerEnv? curEf?
 
 /-- Worker entry point for `--internal-local`: runs enabled single-file passes
     (`reduce-expr`, `drop-type-ascriptions`, `inline-local`, `dead-locals`) to a local
@@ -532,9 +691,9 @@ def runInternalLocal (args : List String) : IO UInt32 := do
           if !rawEdits.isEmpty then
             let (newContent, accepted, rev) ←
               if isPaired then
-                verifyAndFilterPairedEdits cfg fp modName curContent rawEdits opts (some hEnv)
+                verifyAndFilterPairedEdits cfg fp modName curContent rawEdits opts (some hEnv) (some ef)
               else
-                verifyAndFilterIndependentEdits cfg fp modName curContent rawEdits opts (some hEnv)
+                verifyAndFilterIndependentEdits cfg fp modName curContent rawEdits opts (some hEnv) (some ef)
             revertedCount := revertedCount + rev
             if !accepted.isEmpty then
               appliedCount := appliedCount + accepted.size
@@ -1365,9 +1524,9 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
                     if !rawEdits.isEmpty then
                       let (newContent, accepted, rev) ←
                         if isPaired then
-                          verifyAndFilterPairedEdits cfg fp modName curContent rawEdits opts (some hEnv)
+                          verifyAndFilterPairedEdits cfg fp modName curContent rawEdits opts (some hEnv) (some ef)
                         else
-                          verifyAndFilterIndependentEdits cfg fp modName curContent rawEdits opts (some hEnv)
+                          verifyAndFilterIndependentEdits cfg fp modName curContent rawEdits opts (some hEnv) (some ef)
                       totalReverted := totalReverted + rev
                       if !accepted.isEmpty then
                         changedInIter := true

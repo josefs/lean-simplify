@@ -362,7 +362,39 @@ def inlineLocal (ef : ElaboratedFile) : Array TextEdit := Id.run do
 
 /-! ## Pass 3: `--drop-type-ascriptions` -/
 
+/-- Elaborated expressions recorded in the info trees, keyed by the syntax range they elaborate. -/
+private def termExprsByRange (ef : ElaboratedFile) : Std.HashMap (Nat × Nat) (Array Expr) := Id.run do
+  let collect : StateM (Std.HashMap (Nat × Nat) (Array Expr)) Unit := do
+    for tree in ef.infoTrees do
+      tree.visitM' (postNode := fun _ info _ => do
+        if let .ofTermInfo ti := info then
+          if let some (s, e) := stxRange? ti.stx then
+            modify fun m => m.insert (s.byteIdx, e.byteIdx) ((m.getD (s.byteIdx, e.byteIdx) #[]).push ti.expr))
+  let (_, m) := collect.run {}
+  return m
+
+/-- Whether dropping the ascription `(inner : T)` (elaborated to `ascExprs`) is plausibly
+    type-preserving: no coercion was inserted (the inner term elaborated to the very same
+    expression), and the inner term's type does not come from the expected type (numerals,
+    `∅`, anonymous constructors, arithmetic notation and similar are excluded). -/
+private partial def ascriptionDroppable (exprs : Std.HashMap (Nat × Nat) (Array Expr))
+    (inner : Syntax) (ascExprs : Array Expr) : Bool := Id.run do
+  let some (s, e) := stxRange? inner | return false
+  let innerExprs := exprs.getD (s.byteIdx, e.byteIdx) #[]
+  unless innerExprs.any (fun ie => ascExprs.any (· == ie)) do return false
+  let rec shapeOk (stx : Syntax) : Bool :=
+    if stx.isIdent then
+      innerExprs.any fun ie => ie.isFVar || ie.isConst
+    else if stx.isOfKind ``Lean.Parser.Term.paren then
+      shapeOk (stx.getArg 1)
+    else if stx.isOfKind ``Lean.Parser.Term.app then
+      (stx.getArg 0).isIdent
+    else
+      stx.isOfKind ``Lean.Parser.Term.proj
+  return shapeOk inner
+
 private partial def visitDropTypeAscriptions (content : String) (allowLetIdDecl : Bool)
+    (exprs : Std.HashMap (Nat × Nat) (Array Expr))
     (s : Syntax) (acc : Array TextEdit) : Array TextEdit := Id.run do
   let k := s.getKind
   if allowLetIdDecl && k == ``Lean.Parser.Term.letIdDecl then
@@ -381,15 +413,17 @@ private partial def visitDropTypeAscriptions (content : String) (allowLetIdDecl 
             pass := "drop-type-ascriptions"
             description := s!"drop type ascription `{String.Pos.Raw.extract content ts te}`"
           }
-          return visitDropTypeAscriptions content allowLetIdDecl valStx acc
-    return s.getArgs.foldl (fun a c => visitDropTypeAscriptions content allowLetIdDecl c a) acc
+          return visitDropTypeAscriptions content allowLetIdDecl exprs valStx acc
+    return s.getArgs.foldl (fun a c => visitDropTypeAscriptions content allowLetIdDecl exprs c a) acc
 
   if k == ``Lean.Parser.Term.typeAscription then
     if s.getNumArgs >= 4 then
       let innerTerm := s.getArg 1
       if let (some (sPos, ePos), some (isPos, iePos)) := (stxRange? s, stxRange? innerTerm) then
         let innerText := (String.Pos.Raw.extract content isPos iePos).trimAscii.copy
-        if !innerText.isEmpty && !innerText.startsWith "by " && !innerText.startsWith "by\n" then
+        let ascExprs := exprs.getD (sPos.byteIdx, ePos.byteIdx) #[]
+        if !innerText.isEmpty && !innerText.startsWith "by " && !innerText.startsWith "by\n" &&
+            ascriptionDroppable exprs innerTerm ascExprs then
           let repl := wrapParensIfNeeded innerText
           return acc.push {
             startPos := sPos
@@ -399,12 +433,13 @@ private partial def visitDropTypeAscriptions (content : String) (allowLetIdDecl 
             description := s!"drop type ascription on `{innerText}`"
           }
 
-  return s.getArgs.foldl (fun a c => visitDropTypeAscriptions content allowLetIdDecl c a) acc
+  return s.getArgs.foldl (fun a c => visitDropTypeAscriptions content allowLetIdDecl exprs c a) acc
 
 def dropTypeAscriptions (ef : ElaboratedFile) : Array TextEdit := Id.run do
+  let exprs := termExprsByRange ef
   let mut edits : Array TextEdit := #[]
   for cmd in ef.commands do
-    edits := visitDropTypeAscriptions ef.content (isProofCommand cmd) cmd edits
+    edits := visitDropTypeAscriptions ef.content (isProofCommand cmd) exprs cmd edits
   return edits
 
 /-! ## Pass 4: `--reduce-expr` (Beta, Iota, Eta, Delta/Wrapper Reduction) -/

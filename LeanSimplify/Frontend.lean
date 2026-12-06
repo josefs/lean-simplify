@@ -184,13 +184,33 @@ def stripInternalOpts (opts : Options) : Options :=
     only typecheck locally (e.g. dropping a coercion ascription in a lemma statement, which
     changes what the lemma states and can break downstream users) change this hash. -/
 def interfaceFingerprint (env : Environment) : UInt64 := Id.run do
-  let mut entries : Array (String × UInt64) := #[]
-  for (n, ci) in env.constants.map₂.toList do
-    if isPrivateName n || n.isInternalDetail then continue
-    if (declRangeExt.find? (level := .server) env n).isNone then continue
-    entries := entries.push (n.toString, ci.type.hash)
-  let sorted := entries.qsort (fun a b => a.1 < b.1)
+  let sorted := (interfaceEntries env).map (fun (n, h) => (n.toString, h)) |>.qsort (fun a b => a.1 < b.1)
   return sorted.foldl (fun acc (s, h) => mixHash acc (mixHash (hash s) h)) 7
+where
+  interfaceEntries (env : Environment) : Array (Name × UInt64) := Id.run do
+    let mut entries := #[]
+    for (n, ci) in env.constants.map₂.toList do
+      if isPrivateName n || n.isInternalDetail then continue
+      if (declRangeExt.find? (level := .server) env n).isNone then continue
+      entries := entries.push (n, ci.type.hash)
+    return entries
+
+/-- Source positions (in the file that produced `new`) of public declarations whose statement
+    differs from `old`. Returns `none` if a declaration of `old` is missing from `new`, so the
+    change cannot be attributed to a position. -/
+def interfaceChangePositions? (old new : Environment) : Option (Array Position) := Id.run do
+  let newEntries : Std.HashMap Name UInt64 :=
+    (interfaceFingerprint.interfaceEntries new).foldl (fun m (n, h) => m.insert n h) {}
+  let mut out := #[]
+  for (n, h) in interfaceFingerprint.interfaceEntries old do
+    match newEntries[n]? with
+    | none => return none
+    | some h' =>
+      if h != h' then
+        match declRangeExt.find? (level := .server) new n with
+        | some r => out := out.push r.range.pos
+        | none => return none
+  return some out
 
 /-- The expected interface fingerprint recorded in `opts`, if any. -/
 def expectedInterface? (opts : Options) : Option UInt64 :=
