@@ -647,6 +647,7 @@ def runInternalLocal (args : List String) : IO UInt32 := do
     let doInline  := bit 2
     let doDeadLoc := bit 3
     let doDeadImp := bit 4
+    let aggressive := bit 5
     let cfg : CliConfig := {
       verify := verifyStr == "1"
       verbose := verboseStr == "1"
@@ -673,8 +674,8 @@ def runInternalLocal (args : List String) : IO UInt32 := do
 
     let localPasses : Array (String × Bool × (ElaboratedFile → Array TextEdit)) :=
       (if doReduce  then #[("reduce-expr", false, Passes.reduceExpr)] else #[]) ++
-      (if doDropAsc then #[("drop-type-ascriptions", false, Passes.dropTypeAscriptions)] else #[]) ++
-      (if doInline  then #[("inline-local", true, Passes.inlineLocal)] else #[]) ++
+      (if doDropAsc then #[("drop-type-ascriptions", false, Passes.dropTypeAscriptions aggressive)] else #[]) ++
+      (if doInline  then #[("inline-local", true, Passes.inlineLocal aggressive)] else #[]) ++
       (if doDeadLoc then #[("dead-locals", false, Passes.deadLocals)] else #[])
 
     -- Inner per-file local fixpoint: keep iterating while `hEnv` is hot until every
@@ -1448,7 +1449,8 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
             (if p.dropTypeAscriptions then "1" else "0") ++
             (if p.inlineLocal then "1" else "0") ++
             (if p.deadLocals then "1" else "0") ++
-            (if fuseDeadImportsIntoLocal then "1" else "0")
+            (if fuseDeadImportsIntoLocal then "1" else "0") ++
+            (if cfg.aggressive then "1" else "0")
           let mut dirtyForLocal : Array Bool := Array.mkEmpty curEntries.size
           for i in [:curEntries.size] do
             let needLocal := anyLocalPhase && localDirty[i]!
@@ -1471,8 +1473,8 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
         else
           let localPasses : Array (String × Bool × (ElaboratedFile → Array TextEdit)) :=
             (if p.reduceExpr then #[("reduce-expr", false, Passes.reduceExpr)] else #[]) ++
-            (if p.dropTypeAscriptions then #[("drop-type-ascriptions", false, Passes.dropTypeAscriptions)] else #[]) ++
-            (if p.inlineLocal then #[("inline-local", true, Passes.inlineLocal)] else #[]) ++
+            (if p.dropTypeAscriptions then #[("drop-type-ascriptions", false, Passes.dropTypeAscriptions cfg.aggressive)] else #[]) ++
+            (if p.inlineLocal then #[("inline-local", true, Passes.inlineLocal cfg.aggressive)] else #[]) ++
             (if p.deadLocals then #[("dead-locals", false, Passes.deadLocals)] else #[])
           let activeSP ← getActiveSearchPath
           Lean.searchPathRef.set activeSP

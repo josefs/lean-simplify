@@ -285,7 +285,11 @@ private def isProofCommand (cmd : Syntax) : Bool := Id.run do
     return bk == ``Lean.Parser.Command.theorem || bk == ``Lean.Parser.Command.example
   return false
 
-private partial def visitInlineLocal (content : String)
+/-- Without `--aggressive`, only inline right-hand sides up to this many characters, so that
+    named intermediate facts with long proofs are kept for readability. -/
+def maxConservativeInlineLen : Nat := 50
+
+private partial def visitInlineLocal (aggressive : Bool) (content : String)
     (fvarRefs : Std.HashMap String Server.RefInfo)
     (inProof : Bool) (s : Syntax) (acc : Array TextEdit) : Array TextEdit := Id.run do
   let k := s.getKind
@@ -308,7 +312,8 @@ private partial def visitInlineLocal (content : String)
               let rhsRaw := (String.Pos.Raw.extract content valRange.1 valRange.2).trimAscii.copy
               let isByBlock := valStx.getKind == ``Lean.Parser.Term.byTactic ||
                                rhsRaw.startsWith "by " || rhsRaw.startsWith "by\n"
-              if !isByBlock && !rhsRaw.contains '\n' && !rhsRaw.isEmpty then
+              let shortEnough := aggressive || rhsRaw.length ≤ maxConservativeInlineLen
+              if !isByBlock && !rhsRaw.contains '\n' && !rhsRaw.isEmpty && shortEnough then
                 let u := rinfo.usages[0]'(by have := beq_iff_eq.mp hU; omega)
                 if let some uRange := stxRange? u.stx then
                   let afterVal := uRange.1.byteIdx >= valRange.2.byteIdx
@@ -350,14 +355,14 @@ private partial def visitInlineLocal (content : String)
                           pass := "inline-local"
                           description := s!"inline single-use term `{idStx.getId}`"
                         }
-                        return visitInlineLocal content fvarRefs inProof bodyNode acc
-  return s.getArgs.foldl (fun a c => visitInlineLocal content fvarRefs inProof c a) acc
+                        return visitInlineLocal aggressive content fvarRefs inProof bodyNode acc
+  return s.getArgs.foldl (fun a c => visitInlineLocal aggressive content fvarRefs inProof c a) acc
 
-def inlineLocal (ef : ElaboratedFile) : Array TextEdit := Id.run do
+def inlineLocal (aggressive : Bool) (ef : ElaboratedFile) : Array TextEdit := Id.run do
   let fvarRefs := localFVarRefs ef
   let mut edits : Array TextEdit := #[]
   for cmd in ef.commands do
-    edits := visitInlineLocal ef.content fvarRefs (isProofCommand cmd) cmd edits
+    edits := visitInlineLocal aggressive ef.content fvarRefs (isProofCommand cmd) cmd edits
   return edits
 
 /-! ## Pass 3: `--drop-type-ascriptions` -/
@@ -435,11 +440,13 @@ private partial def visitDropTypeAscriptions (content : String) (allowLetIdDecl 
 
   return s.getArgs.foldl (fun a c => visitDropTypeAscriptions content allowLetIdDecl exprs c a) acc
 
-def dropTypeAscriptions (ef : ElaboratedFile) : Array TextEdit := Id.run do
+/-- Binding annotations (`have h : T := e`) are only dropped with `aggressive`, since they
+    document intermediate facts. -/
+def dropTypeAscriptions (aggressive : Bool) (ef : ElaboratedFile) : Array TextEdit := Id.run do
   let exprs := termExprsByRange ef
   let mut edits : Array TextEdit := #[]
   for cmd in ef.commands do
-    edits := visitDropTypeAscriptions ef.content (isProofCommand cmd) exprs cmd edits
+    edits := visitDropTypeAscriptions ef.content (aggressive && isProofCommand cmd) exprs cmd edits
   return edits
 
 /-! ## Pass 4: `--reduce-expr` (Beta, Iota, Eta, Delta/Wrapper Reduction) -/
