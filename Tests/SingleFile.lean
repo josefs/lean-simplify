@@ -93,4 +93,8 @@ def useRecord (k : Nat) : Nat :=
   let r : MyRecord := { val := k, unusedTag := 7 }
   r.val
 
+-- 12. Ascription in a theorem statement (MUST NOT be dropped: `n + 1 > 0` would still
+--     typecheck, but over `Nat` instead of `Int`, changing what the theorem states)
+theorem castStatement (n : Nat) : (n : Int) + 1 > 0 := by omega
+
 end SingleFileTest

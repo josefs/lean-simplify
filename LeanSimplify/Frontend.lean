@@ -172,6 +172,44 @@ where
     closure must be preserved because other modules import it or it is a library root. -/
 def protectImportsKey : Name := `leanSimplify.protectImportClosure
 
+/-- Internal per-file option (never passed to Lean) holding the original module's
+    `interfaceFingerprint`; verification rejects candidates whose fingerprint differs. -/
+def interfaceHashKey : Name := `leanSimplify.interfaceHash
+
+/-- Remove the tool's internal keys before handing options to Lean. -/
+def stripInternalOpts (opts : Options) : Options :=
+  opts.erase protectImportsKey |>.erase interfaceHashKey
+
+/-- Hash of the names and types of a module's user-written public declarations. Edits that
+    only typecheck locally (e.g. dropping a coercion ascription in a lemma statement, which
+    changes what the lemma states and can break downstream users) change this hash. -/
+def interfaceFingerprint (env : Environment) : UInt64 := Id.run do
+  let mut entries : Array (String × UInt64) := #[]
+  for (n, ci) in env.constants.map₂.toList do
+    if isPrivateName n || n.isInternalDetail then continue
+    if (declRangeExt.find? (level := .server) env n).isNone then continue
+    entries := entries.push (n.toString, ci.type.hash)
+  let sorted := entries.qsort (fun a b => a.1 < b.1)
+  return sorted.foldl (fun acc (s, h) => mixHash acc (mixHash (hash s) h)) 7
+
+/-- The expected interface fingerprint recorded in `opts`, if any. -/
+def expectedInterface? (opts : Options) : Option UInt64 :=
+  match opts.find? interfaceHashKey with
+  | some (.ofNat n) => some n.toUInt64
+  | _ => none
+
+/-- Record `ef`'s interface fingerprint in `opts` (unless one is already recorded). -/
+def withInterfaceOf (opts : Options) (env : Environment) : Options :=
+  if (expectedInterface? opts).isSome then opts
+  else opts.insert interfaceHashKey (.ofNat (interfaceFingerprint env).toNat)
+
+/-- Error message if `env`'s interface differs from the one recorded in `opts`. -/
+def interfaceMismatch? (opts : Options) (env : Environment) : Option String :=
+  match expectedInterface? opts with
+  | some h => if interfaceFingerprint env != h then
+      some "edit changes the statement of a public declaration" else none
+  | none => none
+
 private unsafe def enableInitializersImpl : IO Unit :=
   Lean.enableInitializersExecution
 
@@ -185,7 +223,7 @@ def elaborateSource (filePath : System.FilePath) (moduleName : Name) (content : 
     (baseOpts : Options := {}) : IO ElaboratedFile := do
   let inputCtx := Parser.mkInputContext content filePath.toString
   let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts := baseOpts.erase protectImportsKey
+  let opts := stripInternalOpts baseOpts
     |>.setBool `Elab.async false
     |>.setBool `linter.unusedVariables false
   ensureInitializersEnabled
@@ -219,7 +257,7 @@ def elaborateSourceWithEnv (filePath : System.FilePath) (moduleName : Name) (con
     (headerEnv : Environment) (baseOpts : Options := {}) : IO ElaboratedFile := do
   let inputCtx := Parser.mkInputContext content filePath.toString
   let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts := baseOpts.erase protectImportsKey
+  let opts := stripInternalOpts baseOpts
     |>.setBool `Elab.async false
     |>.setBool `linter.unusedVariables false
   let cmdState := Command.mkState headerEnv messages opts
@@ -302,6 +340,9 @@ def runInternalCheck (args : List String) : IO UInt32 := do
         if msg.severity == .error then
           IO.eprintln (← msg.toString)
       return 1
+    if let some err := interfaceMismatch? opts ef.env then
+      IO.eprintln err
+      return 1
     if !stagePathStr.isEmpty then
       let outPath := System.FilePath.mk stagePathStr
       if let some parent := outPath.parent then
@@ -369,6 +410,8 @@ def checkSource (filePath : System.FilePath) (moduleName : Name) (content : Stri
   | some hEnv =>
     let ef ← elaborateSourceWithEnv filePath moduleName content hEnv baseOpts
     if !ef.hasErrors then
+      if let some err := interfaceMismatch? baseOpts ef.env then
+        return (false, #[err])
       return (true, #[])
     let mut errs : Array String := #[]
     for msg in ef.messages.toList do

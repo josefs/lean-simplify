@@ -505,6 +505,7 @@ def runInternalLocal (args : List String) : IO UInt32 := do
       IO.println "INIT_ERR"
       return 0
     let hEnv := ef.headerEnv
+    let opts := withInterfaceOf opts ef.env
     let mut curContent := initContent
     let mut appliedCount := 0
     let mut revertedCount := 0
@@ -1339,6 +1340,7 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
                 nextEntries := nextEntries.push (fp, modName, initContent)
                 continue
               let hEnv := ef.headerEnv
+              let opts := withInterfaceOf opts ef.env
               let mut curContent := initContent
               let mut fileChanged := false
               let mut converged := localPasses.isEmpty
