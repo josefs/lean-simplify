@@ -1190,8 +1190,11 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
   let mut importsDirty : Array Bool := Array.replicate curEntries.size true
 
   -- Run a single-file worker pass (`mask`) across all `dirtyMask` files in `entries`
-  -- concurrently, respecting the intra-target import DAG so every upstream `.olean` is
-  -- staged before any downstream importer starts.
+  -- concurrently. Local passes never change the statements of public declarations or the
+  -- import closure of imported modules (both enforced during verification), so every file can
+  -- be processed against the overlay as it was at the start of the phase, ignoring the import
+  -- DAG. Workers stage into a private directory (so no worker reads a half-written `.olean`),
+  -- and modified modules are promoted into `iterOverlayDir` once all workers have finished.
   let runLocalPhaseParallel (mask : String) (passTag : String) (iter : Nat)
       (entries : Array (System.FilePath × Name × String))
       (dirtyMask : Array Bool)
@@ -1200,23 +1203,29 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
       IO (Array (System.FilePath × Name × String) × Std.HashMap System.FilePath (Array TextEdit) × Nat × Bool × Array Nat × Array Bool) := do
     if !dirtyMask.any id then
       return (entries, appliedAcc, revAcc, false, #[], Array.replicate entries.size true)
-    let deps ← buildImportDag entries
     let curSP ← getActiveSearchPath
-    prepareOverlayForEntries iterOverlayDir curSP entries
-    let results ← runDagParallel entries.size deps effectiveJobs
-      (work := fun i => do
-        if !dirtyMask[i]! then
-          return (entries[i]!.2.2, 0, 0, false, false, true, "")
-        let (fp, modName, initContent) := entries[i]!
-        let opts := fileOpts.getD fp Options.empty
-        let workerSP ← getActiveSearchPath
-        let stagePath := iterOverlayDir / moduleOleanRelPath modName
-        runLocalWorkerSubprocess cfg mask fp modName initContent opts (some stagePath) (some workerSP) s!"i{iter}f{i}")
-      (onComplete := fun _ (_, _, _, ch, _, _, stderrText) => do
-        if !stderrText.trimAscii.isEmpty then
-          IO.eprint stderrText
-        if ch then
-          overlayDirtyRef.set true)
+    let phaseStageDir := System.FilePath.mk s!"/tmp/lean-simplify-stage-{pid}-{iter}-{passTag}"
+    prepareOverlayForEntries phaseStageDir curSP entries
+    let noDeps : Array (Array Nat) := Array.replicate entries.size #[]
+    let results ← try
+        let results ← runDagParallel entries.size noDeps effectiveJobs
+          (work := fun i => do
+            if !dirtyMask[i]! then
+              return (entries[i]!.2.2, 0, 0, false, false, true, "")
+            let (fp, modName, initContent) := entries[i]!
+            let opts := fileOpts.getD fp Options.empty
+            let stagePath := phaseStageDir / moduleOleanRelPath modName
+            runLocalWorkerSubprocess cfg mask fp modName initContent opts (some stagePath) (some curSP) s!"i{iter}f{i}")
+          (onComplete := fun _ (_, _, _, _, _, _, stderrText) => do
+            if !stderrText.trimAscii.isEmpty then
+              IO.eprint stderrText)
+        for i in [:entries.size] do
+          if let some (_, _, _, true, _, _, _) := results[i]! then
+            copyStagedModule phaseStageDir iterOverlayDir curSP entries[i]!.2.1
+            overlayDirtyRef.set true
+        pure results
+      finally
+        try IO.FS.removeDirAll phaseStageDir catch _ => pure ()
     let mut nextEntries : Array (System.FilePath × Name × String) := Array.mkEmpty entries.size
     let mut nextApplied := appliedAcc
     let mut nextRev := revAcc
