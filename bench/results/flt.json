@@ -1,0 +1,4 @@
+{"name": "flt", "url": "https://github.com/ImperialCollegeLondon/FLT", "commit": "9b206551518fab091d7c5170fece4e0f414646cc", "toolchain": "leanprover/lean4:v4.36.0-rc1",
+ "flags": "", "seconds": 3010, "builds_after": true,
+ "diffstat": " 105 files changed, 366 insertions(+), 554 deletions(-)",
+ "before": {"files": 271, "lines": 58809, "bytes": 2791018, "code_lines": 41578, "code_chars": 1997056, "decls": 3685, "theorems": 2260, "imports": 391}, "after": {"files": 271, "lines": 58621, "bytes": 2779838, "code_lines": 41392, "code_chars": 1987522, "decls": 3685, "theorems": 2260, "imports": 391}, "passes": {"applied": {"drop-type-ascriptions": 194, "dead-locals": 59, "inline-local": 176, "reduce-expr": 98}, "reverted": {"drop-type-ascriptions": 157, "dead-locals": 77, "inline-local": 95, "reduce-expr": 27}}}

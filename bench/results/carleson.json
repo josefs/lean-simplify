@@ -1,0 +1,4 @@
+{"name": "carleson", "url": "https://github.com/fpvandoorn/carleson", "commit": "cda88b755539ed32a86b5af7de69cd04f80750e0", "toolchain": "leanprover/lean4:v4.36.0-rc1",
+ "flags": "", "seconds": 1946, "builds_after": true,
+ "diffstat": " 56 files changed, 231 insertions(+), 283 deletions(-)",
+ "before": {"files": 129, "lines": 50152, "bytes": 2432387, "code_lines": 41602, "code_chars": 1855860, "decls": 3108, "theorems": 2611, "imports": 8}, "after": {"files": 129, "lines": 50100, "bytes": 2428814, "code_lines": 41552, "code_chars": 1853037, "decls": 3108, "theorems": 2611, "imports": 8}, "passes": {"applied": {"reduce-expr": 104, "drop-type-ascriptions": 79, "dead-locals": 21, "inline-local": 54}, "reverted": {"reduce-expr": 44, "drop-type-ascriptions": 21, "dead-locals": 45, "inline-local": 28}}}
