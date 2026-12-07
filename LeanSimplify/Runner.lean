@@ -688,7 +688,7 @@ def runInternalLocal (args : List String) : IO UInt32 := do
         for (phaseName, isPaired, passFn) in localPasses do
           if unchangedStreak >= localPasses.size then
             break
-          let rawEdits := passFn ef
+          let rawEdits := Passes.polishEdits ef.content (passFn ef) isPaired
           if !rawEdits.isEmpty then
             let (newContent, accepted, rev) ←
               if isPaired then
@@ -1522,7 +1522,7 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
                   for (phaseName, isPaired, passFn) in localPasses do
                     if unchangedStreak >= localPasses.size then
                       break
-                    let rawEdits := passFn ef
+                    let rawEdits := Passes.polishEdits ef.content (passFn ef) isPaired
                     if !rawEdits.isEmpty then
                       let (newContent, accepted, rev) ←
                         if isPaired then

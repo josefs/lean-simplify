@@ -526,6 +526,18 @@ private partial def visitReduceExpr (content : String) (s : Syntax) (acc : Array
                     before.endsWith "," || before.endsWith "[")
                 else false
               let repl := if needsParens then wrapParensIfNeeded innerTxt else innerTxt
+              -- Keep a line break between `by` and `exact` (`:= by⏎  exact e` → `:=⏎  e`) so
+              -- that collapsing the wrapper does not produce overlong lines.
+              let (sPos, repl) := Id.run do
+                if needsParens then return (sPos, repl)
+                let some byEnd := (s.getArg 0).getTailPos? | return (sPos, repl)
+                let some exStart := t.getPos? | return (sPos, repl)
+                let gap := String.Pos.Raw.extract content byEnd exStart
+                let lines := gap.splitOn "\n"
+                if lines.length < 2 then return (sPos, repl)
+                let mut b := sPos.byteIdx
+                while b > 0 && byteAt content (b - 1) == ' '.toNat.toUInt8 do b := b - 1
+                return (⟨b⟩, "\n" ++ lines.getLast! ++ repl)
               return acc.push {
                 startPos := sPos
                 endPos := ePos
@@ -654,5 +666,137 @@ def reduceExpr (ef : ElaboratedFile) : Array TextEdit := Id.run do
   for cmd in ef.commands do
     edits := visitReduceExpr ef.content cmd edits
   return edits
+
+/-! ## Cosmetic polishing of local edits -/
+
+/-- Mathlib's line-length limit; edits may not push a line past it. -/
+def maxLineLength : Nat := 100
+
+private def isWsByte (b : UInt8) : Bool := b == ' '.toNat.toUInt8 || b == '\t'.toNat.toUInt8
+
+private def lineStartIdx (bytes : ByteArray) (i : Nat) : Nat := Id.run do
+  let mut j := min i bytes.size
+  while j > 0 && bytes[j - 1]! != '\n'.toNat.toUInt8 do j := j - 1
+  return j
+
+private def lineEndIdx (bytes : ByteArray) (i : Nat) : Nat := Id.run do
+  let mut j := i
+  while j < bytes.size && bytes[j]! != '\n'.toNat.toUInt8 do j := j + 1
+  return j
+
+private def prevNonWs (bytes : ByteArray) (i : Nat) : UInt8 := Id.run do
+  let mut j := min i bytes.size
+  while j > 0 do
+    let b := bytes[j - 1]!
+    if !(isWsByte b || b == '\n'.toNat.toUInt8) then return b
+    j := j - 1
+  return 0
+
+private def nextNonWs (bytes : ByteArray) (i : Nat) : UInt8 := Id.run do
+  let mut j := i
+  while j < bytes.size do
+    let b := bytes[j]!
+    if !(isWsByte b || b == '\n'.toNat.toUInt8) then return b
+    j := j + 1
+  return 0
+
+private def isBareIdent (s : String) : Bool :=
+  !s.isEmpty && !s.startsWith "." && s.all fun c => isIdRest c || c == '.'
+
+/-- `f a.b (c d) _` — an application of atoms with no operators or binders at top level. -/
+private def isPlainApp (s : String) : Bool := Id.run do
+  let mut depth : Int := 0
+  let mut word := ""
+  for c in (s ++ " ").toList do
+    if c == '(' || c == '[' || c == '{' || c == '⟨' then depth := depth + 1
+    else if c == ')' || c == ']' || c == '}' || c == '⟩' then depth := depth - 1
+    else if depth == 0 then
+      if isIdRest c || c == '.' || c == '@' then word := word.push c
+      else if c == ' ' then
+        if ["fun", "by", "if", "match", "let", "have", "show", "do", "then", "else"].contains word then
+          return false
+        word := ""
+      else return false
+  return depth == 0
+
+private def isOpenDelim (b : UInt8) : Bool :=
+  b == '('.toNat.toUInt8 || b == '['.toNat.toUInt8 || b == ','.toNat.toUInt8
+
+private def isCloseDelim (b : UInt8) : Bool :=
+  b == ')'.toNat.toUInt8 || b == ']'.toNat.toUInt8 || b == ','.toNat.toUInt8
+
+/-- Cosmetic clean-up of a local edit, so accepted edits read like hand-written code:
+    * drop parentheses the edit added when its context is already delimited (`[e, (f x)]`);
+    * turn `f (x)` into `f x` when the replacement is a bare identifier filling a parenthesis;
+    * when deleting a tactic that follows a `·` bullet, pull the next tactic onto the bullet line;
+    * reject edits that push a line past `maxLineLength` characters. -/
+def polishEdit (content : String) (e : TextEdit) : Option TextEdit := Id.run do
+  let bytes := content.toUTF8
+  let mut s := min e.startPos.byteIdx bytes.size
+  let mut t := min e.endPos.byteIdx bytes.size
+  let mut repl := e.replacement
+  -- Split `repl` into leading layout (e.g. `"\n  "` from the `by exact` rewrite) and the term.
+  let lead := (repl.takeWhile fun c => c == ' ' || c == '\n').copy
+  let core := String.Pos.Raw.extract repl ⟨lead.utf8ByteSize⟩ ⟨repl.utf8ByteSize⟩
+  if core.startsWith "(" && core.endsWith ")" && isAtomicText core then
+    let inner := String.Pos.Raw.extract core ⟨1⟩ ⟨core.utf8ByteSize - 1⟩
+    let ls := lineStartIdx bytes s
+    let linePrefix := (String.Pos.Raw.extract content ⟨ls⟩ ⟨s⟩ ++ lead).splitOn "\n" |>.getLast!
+    let pre := linePrefix.trimAscii.copy
+    let restOfLine := String.Pos.Raw.extract content ⟨t⟩ ⟨lineEndIdx bytes t⟩
+    let indentOf (l : String) := (l.takeWhile (· == ' ')).copy.length
+    let nextIndent := Id.run do
+      let mut j := lineEndIdx bytes t
+      while j < bytes.size do
+        let le := lineEndIdx bytes (j + 1)
+        let l := String.Pos.Raw.extract content ⟨j + 1⟩ ⟨le⟩
+        if !l.trimAscii.isEmpty then return indentOf l
+        j := le
+      return 0
+    let termEnds := restOfLine.trimAscii.isEmpty && nextIndent ≤ indentOf linePrefix
+    let delimited := isOpenDelim (prevNonWs bytes s) && isCloseDelim (nextNonWs bytes t)
+    let wholeTerm := termEnds && isPlainApp inner &&
+      (pre.isEmpty || pre == "·" || pre.endsWith ":=" || pre == "exact" || pre.endsWith " exact")
+    if delimited || wholeTerm then
+      repl := lead ++ inner
+  if isBareIdent repl && s > 1 && t + 1 < bytes.size &&
+      bytes[s - 1]! == '('.toNat.toUInt8 && bytes[t]! == ')'.toNat.toUInt8 then
+    let before := bytes[s - 2]!
+    let after := bytes[t + 1]!
+    if (isWsByte before || isOpenDelim before) &&
+        (isWsByte after || after == '\n'.toNat.toUInt8 || isCloseDelim after) then
+      s := s - 1
+      t := t + 1
+  if repl.isEmpty then
+    let ls := lineStartIdx bytes s
+    let le := lineEndIdx bytes t
+    let pre := String.Pos.Raw.extract content ⟨ls⟩ ⟨s⟩
+    let post := String.Pos.Raw.extract content ⟨t⟩ ⟨le⟩
+    if pre.trimAscii.copy == "·" && post.trimAscii.copy.isEmpty && le < bytes.size then
+      let mut j := le + 1
+      while j < bytes.size && isWsByte bytes[j]! do j := j + 1
+      if j < bytes.size && bytes[j]! != '\n'.toNat.toUInt8 &&
+          (String.Pos.Raw.extract content ⟨le + 1⟩ ⟨j⟩).length == pre.length then
+        t := j
+  if !repl.contains '\n' then
+    let ls := lineStartIdx bytes s
+    let le := lineEndIdx bytes t
+    let newLine := String.Pos.Raw.extract content ⟨ls⟩ ⟨s⟩ ++ repl ++
+      String.Pos.Raw.extract content ⟨t⟩ ⟨le⟩
+    let oldMax := ((String.Pos.Raw.extract content ⟨ls⟩ ⟨le⟩).splitOn "\n").foldl
+      (fun m l => max m l.length) 0
+    if newLine.length > maxLineLength && newLine.length > oldMax then return none
+  return some { e with startPos := ⟨s⟩, endPos := ⟨t⟩, replacement := repl }
+
+/-- `polishEdit` over a pass's edits; for paired passes, a pair is kept only if both halves are. -/
+def polishEdits (content : String) (edits : Array TextEdit) (paired : Bool) : Array TextEdit := Id.run do
+  if !paired then return edits.filterMap (polishEdit content)
+  let mut out := #[]
+  let mut i := 0
+  while i + 1 < edits.size do
+    if let (some a, some b) := (polishEdit content edits[i]!, polishEdit content edits[i + 1]!) then
+      out := (out.push a).push b
+    i := i + 2
+  return out
 
 end LeanSimplify.Passes
