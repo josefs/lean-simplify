@@ -172,37 +172,65 @@ where
     closure must be preserved because other modules import it or it is a library root. -/
 def protectImportsKey : Name := `leanSimplify.protectImportClosure
 
+/-- Internal per-file option (never passed to Lean) marking a module that other modules of the
+    workspace import, so that their proofs may unfold its definitions. -/
+def hasImportersKey : Name := `leanSimplify.hasImporters
+
 /-- Internal per-file option (never passed to Lean) holding the original module's
     `interfaceFingerprint`; verification rejects candidates whose fingerprint differs. -/
 def interfaceHashKey : Name := `leanSimplify.interfaceHash
 
 /-- Remove the tool's internal keys before handing options to Lean. -/
 def stripInternalOpts (opts : Options) : Options :=
-  opts.erase protectImportsKey |>.erase interfaceHashKey
+  opts.erase protectImportsKey |>.erase interfaceHashKey |>.erase hasImportersKey
 
 /-- Hash of the names and types of a module's user-written public declarations. Edits that
     only typecheck locally (e.g. dropping a coercion ascription in a lemma statement, which
-    changes what the lemma states and can break downstream users) change this hash. -/
-def interfaceFingerprint (env : Environment) : UInt64 := Id.run do
-  let sorted := (interfaceEntries env).map (fun (n, h) => (n.toString, h)) |>.qsort (fun a b => a.1 < b.1)
+    changes what the lemma states and can break downstream users) change this hash.
+
+    With `withValues` (for modules that other modules import), the values of non-theorem
+    definitions are hashed too, because downstream proofs unfold them. So are the private and
+    auxiliary constants a value refers to, such as abstracted `_proof_n` lemmas, whose statements
+    can change even when the value's own term does not. -/
+def interfaceFingerprint (env : Environment) (withValues : Bool) : UInt64 := Id.run do
+  let sorted := (interfaceEntries env withValues).map (fun (n, h) => (n.toString, h)) |>.qsort (fun a b => a.1 < b.1)
   return sorted.foldl (fun acc (s, h) => mixHash acc (mixHash (hash s) h)) 7
 where
-  interfaceEntries (env : Environment) : Array (Name × UInt64) := Id.run do
+  interfaceEntries (env : Environment) (withValues : Bool) : Array (Name × UInt64) := Id.run do
     let mut entries := #[]
     for (n, ci) in env.constants.map₂.toList do
       if isPrivateName n || n.isInternalDetail then continue
       if (declRangeExt.find? (level := .server) env n).isNone then continue
-      entries := entries.push (n, ci.type.hash)
+      entries := entries.push (n, if withValues then entryHash env ci else ci.type.hash)
     return entries
+  entryHash (env : Environment) (ci : ConstantInfo) : UInt64 := Id.run do
+    let .defnInfo d := ci | return ci.type.hash
+    let mut acc := mixHash d.type.hash d.value.hash
+    let mut todo := d.value.getUsedConstants.toList
+    let mut seen : NameSet := {}
+    while true do
+      match todo with
+      | [] => break
+      | c :: rest =>
+        todo := rest
+        if seen.contains c || !(c.isInternalDetail || isPrivateName c) then continue
+        seen := seen.insert c
+        let some aux := env.find? c | continue
+        acc := mixHash acc (mixHash (hash c) aux.type.hash)
+        if let .defnInfo ad := aux then
+          acc := mixHash acc ad.value.hash
+          todo := ad.value.getUsedConstants.toList ++ todo
+    return acc
 
 /-- Source positions (in the file that produced `new`) of public declarations whose statement
     differs from `old`. Returns `none` if a declaration of `old` is missing from `new`, so the
     change cannot be attributed to a position. -/
-def interfaceChangePositions? (old new : Environment) : Option (Array Position) := Id.run do
+def interfaceChangePositions? (old new : Environment) (withValues : Bool) :
+    Option (Array Position) := Id.run do
   let newEntries : Std.HashMap Name UInt64 :=
-    (interfaceFingerprint.interfaceEntries new).foldl (fun m (n, h) => m.insert n h) {}
+    (interfaceFingerprint.interfaceEntries new withValues).foldl (fun m (n, h) => m.insert n h) {}
   let mut out := #[]
-  for (n, h) in interfaceFingerprint.interfaceEntries old do
+  for (n, h) in interfaceFingerprint.interfaceEntries old withValues do
     match newEntries[n]? with
     | none => return none
     | some h' =>
@@ -221,13 +249,14 @@ def expectedInterface? (opts : Options) : Option UInt64 :=
 /-- Record `ef`'s interface fingerprint in `opts` (unless one is already recorded). -/
 def withInterfaceOf (opts : Options) (env : Environment) : Options :=
   if (expectedInterface? opts).isSome then opts
-  else opts.insert interfaceHashKey (.ofNat (interfaceFingerprint env).toNat)
+  else opts.insert interfaceHashKey
+    (.ofNat (interfaceFingerprint env (opts.getBool hasImportersKey)).toNat)
 
 /-- Error message if `env`'s interface differs from the one recorded in `opts`. -/
 def interfaceMismatch? (opts : Options) (env : Environment) : Option String :=
   match expectedInterface? opts with
-  | some h => if interfaceFingerprint env != h then
-      some "edit changes the statement of a public declaration" else none
+  | some h => if interfaceFingerprint env (opts.getBool hasImportersKey) != h then
+      some "edit changes the statement or definition of a public declaration" else none
   | none => none
 
 private unsafe def enableInitializersImpl : IO Unit :=

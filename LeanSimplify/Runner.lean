@@ -435,14 +435,15 @@ private def localizedAccept
         let g := toGroup msg.pos
         bad := bad.insert g ((bad.getD g #[]).push (← msg.toString))
     if !ef.hasErrors then
-      match interfaceChangePositions? baseEnv ef.env with
+      match interfaceChangePositions? baseEnv ef.env (baseOpts.getBool hasImportersKey) with
       | none =>
         if debug then IO.eprintln s!"  [localized] fallback: unattributable interface change"
         return none
       | some ps =>
         for p in ps do
           let g := toGroup p
-          bad := bad.insert g ((bad.getD g #[]).push "edit changes the statement of a public declaration")
+          bad := bad.insert g ((bad.getD g #[]).push
+            "edit changes the statement or definition of a public declaration")
     if debug then
       IO.eprintln s!"  [localized] round: testing {testing.size}, bad {bad.size}, {(← IO.monoMsNow) - t0}ms"
     if bad.toList.any (fun (g, _) => !testing.contains g) then
@@ -1287,20 +1288,23 @@ def runSimplifier (cfg : CliConfig) : IO RunSummary := do
   let mut fileOpts : Std.HashMap System.FilePath Options := {}
   -- Modules whose transitive import closure `dead-imports` must preserve: anything imported by
   -- another project module (or target) and every library root.
-  let mut protectedMods : Std.HashSet Name := {}
+  let mut importedMods : Std.HashSet Name := {}
+  if let some ws := ws? then
+    for (fp, _) in ← workspaceLeanFiles ws do
+      for imp in ← parseImportNames fp (← IO.FS.readFile fp) do
+        importedMods := importedMods.insert imp
+  for (fp, _, content) in sortedEntries do
+    for imp in ← parseImportNames fp content do
+      importedMods := importedMods.insert imp
+  let mut protectedMods := importedMods
   if let some ws := ws? then
     for r in workspaceLibRoots ws do
       protectedMods := protectedMods.insert r
-    for (fp, _) in ← workspaceLeanFiles ws do
-      for imp in ← parseImportNames fp (← IO.FS.readFile fp) do
-        protectedMods := protectedMods.insert imp
-  for (fp, _, content) in sortedEntries do
-    for imp in ← parseImportNames fp content do
-      protectedMods := protectedMods.insert imp
   for (fp, modName, content) in sortedEntries do
     originals := originals.insert fp content
     let opts ← moduleLeanOptions ws? fp
     let opts := if protectedMods.contains modName then opts.setBool protectImportsKey true else opts
+    let opts := if importedMods.contains modName then opts.setBool hasImportersKey true else opts
     fileOpts := fileOpts.insert fp opts
 
   let mut curEntries := sortedEntries

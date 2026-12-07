@@ -31,7 +31,7 @@ All passes are enabled by default and can be individually toggled via `--<pass>`
   - **Outer (project-wide) fixpoint**: Runs cross-file passes (`unused-binders`, `inline-single-use`, `dead-fields`, `dead-decls`) and `dead-imports` up to `--max-iters <N>` (default `3`), tracking dirty files so converged files are skipped on subsequent iterations.
 - **DAG-parallel file processing**: Schedules independent files concurrently (`-j` / `--jobs <N>`, default auto up to 4) respecting intra-project import dependencies.
 - **Subprocess isolation**: Multi-file local and project workers run in isolated child processes so Lean's imported `CompactedRegion` memory is reclaimed between phases.
-- **Elaborator verification**: Edits are verified by default (using bisection to isolate and revert only breaking edits) and can be disabled with `--no-verify`. Local passes must also leave the elaborated statements of public declarations unchanged, so an edit that still typechecks but changes what a lemma states (e.g. dropping the `(n : ℤ)` cast in a statement) is reverted.
+- **Elaborator verification**: Edits are verified by default (using bisection to isolate and revert only breaking edits) and can be disabled with `--no-verify`. Local passes must also leave the elaborated statements of public declarations unchanged, so an edit that still typechecks but changes what a lemma states (e.g. dropping the `(n : ℤ)` cast in a statement) is reverted. In modules imported by other modules of the project, the bodies of public definitions (including the auxiliary `_proof_n` constants Lean abstracts out of them) must also stay unchanged, because downstream `simp [f]` or `unfold f` calls can depend on their exact form.
 
 ## Building
 
