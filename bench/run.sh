@@ -3,6 +3,9 @@
 #
 #   bench/run.sh <name> <git-url> <rev> [extra lean-simplify flags...]
 #
+# Env: JOBS (workers, default 6), WORK (clone dir), SUBDIR (Lake project inside the repo),
+# LEAN_SIMPLIFY (prebuilt binary).
+#
 # Clones into $BENCH_DIR/<name> (default ~/Repos/lean-bench), builds the project (fetching the Mathlib
 # cache when available), measures source size, runs `lean-simplify -i`, measures again, re-runs
 # `lake build` to confirm the simplified project still compiles, and writes
@@ -14,11 +17,11 @@ shift 3
 here=$(cd "$(dirname "$0")" && pwd)
 tool=${LEAN_SIMPLIFY:-}
 jobs=${JOBS:-6}
-work=${BENCH_DIR:-$HOME/Repos/lean-bench}/$name
+work=${WORK:-${BENCH_DIR:-$HOME/Repos/lean-bench}/$name}
 out=$here/results
 mkdir -p "$out" "$(dirname "$work")"
 
-if [ ! -d "$work/.git" ]; then
+if [ ! -e "$work/.git" ]; then
   git clone -q "$url" "$work"
 fi
 cd "$work"
@@ -26,6 +29,7 @@ git fetch -q origin "$rev" 2>/dev/null || true
 git checkout -q --force "$rev"
 git clean -qfd -e .lake
 commit=$(git rev-parse HEAD)
+cd "${SUBDIR:-.}"
 
 have=$(tr -d '[:space:]' <lean-toolchain)
 # Use a snapshot build (matching the project's toolchain) so rebuilding the dev tree mid-run is safe.
