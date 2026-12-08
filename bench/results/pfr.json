@@ -1,0 +1,4 @@
+{"name": "pfr", "url": "https://github.com/teorth/pfr", "commit": "33488bffbe72da5f8939701e89d1ccc0d6954ce6", "toolchain": "leanprover/lean4:v4.37.0-rc1",
+ "flags": "", "seconds": 794, "builds_after": true,
+ "diffstat": " 30 files changed, 102 insertions(+), 144 deletions(-)",
+ "before": {"files": 74, "lines": 21605, "bytes": 1087370, "code_lines": 17943, "code_chars": 836631, "imports": 85, "decls": 1099, "theorems": 973}, "after": {"files": 74, "lines": 21563, "bytes": 1085654, "code_lines": 17901, "code_chars": 835156, "imports": 85, "decls": 1099, "theorems": 973}, "passes": {"applied": {"inline-local": 54, "dead-locals": 16, "reduce-expr": 58, "drop-type-ascriptions": 11}, "reverted": {"inline-local": 20, "dead-locals": 38, "reduce-expr": 20, "drop-type-ascriptions": 16}}}

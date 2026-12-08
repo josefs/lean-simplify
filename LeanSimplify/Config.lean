@@ -123,6 +123,8 @@ structure CliConfig where
   verify           : Bool := true
   allowDeadPublic  : Bool := false
   allowInlinePublic : Bool := false
+  /-- Also drop `have`/`let` binding types and inline long single-use locals (less readable). -/
+  aggressive       : Bool := false
   roots            : Array Lean.Name := #[]
   maxIters         : Nat := 3
   /-- Maximum inner per-file local fixpoint iterations per outer iteration. -/
@@ -163,6 +165,7 @@ EXECUTION & SAFETY OPTIONS:
   --roots <d1,d2,...>             Comma-separated root declarations to preserve during dead-decl elimination
   --allow-dead-public             Allow removing unreferenced non-private declarations (outside --roots)
   --allow-inline-public           Allow single-use inlining of non-private declarations (default: private only)
+  --aggressive                    Also drop `have`/`let` binding types and inline long single-use locals
   --max-iters <N>                 Maximum outer (project-wide) fixpoint iterations (default: 3)
   --max-local-iters <N>           Maximum inner (per-file local) fixpoint iterations per outer iteration (default: 3)
   -j, --jobs <N>                  Max parallel file workers across the import DAG (default: auto up to 4; 1 = sequential)
@@ -210,6 +213,8 @@ def parseArgs (args : List String) : Except String CliConfig := do
       cfg := { cfg with allowDeadPublic := true }; rest := tl
     | "--allow-inline-public" :: tl =>
       cfg := { cfg with allowInlinePublic := true }; rest := tl
+    | "--aggressive" :: tl =>
+      cfg := { cfg with aggressive := true }; rest := tl
     | "-v" :: tl | "--verbose" :: tl =>
       cfg := { cfg with verbose := true }; rest := tl
     | "--all" :: tl =>

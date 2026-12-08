@@ -9,4 +9,6 @@ def entryPoint (n : Nat) : Nat :=
   let b := helperSingleUse a
   helperMultiUse b + helperMultiUse n
 
+theorem swap_apply : swap.toFun (1, 2) = (2, 1) := rfl
+
 end MultiTest

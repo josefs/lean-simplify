@@ -40,33 +40,33 @@ open Lean
 def isAtomicText (s : String) : Bool := Id.run do
   let t := s.trimAscii.copy
   if t.isEmpty then return true
-  if (t.startsWith "(" && t.endsWith ")") ||
-     (t.startsWith "[" && t.endsWith "]") ||
-     (t.startsWith "{" && t.endsWith "}") ||
-     (t.startsWith "⟨" && t.endsWith "⟩") then
-    -- Quick balanced-delimiter check on the outer pair
-    let chars := t.toList
-    let openCh := chars.head!
-    let closeCh := chars.getLast!
-    let mut depth : Int := 0
-    let mut closedEarly := false
-    let n := chars.length
-    let mut idx := 0
-    for c in chars do
-      if c == openCh then depth := depth + 1
-      else if c == closeCh then depth := depth - 1
-      if depth == 0 && idx + 1 < n then
-        closedEarly := true
-        break
-      idx := idx + 1
-    if !closedEarly && depth == 0 then return true
-  -- Plain identifier or numeric literal (no spaces, no operators)
-  let mut allIdent := true
-  for c in t.toList do
-    if !(c.isAlphanum || c == '_' || c == '.' || c == '\'') then
-      allIdent := false
-      break
-  return allIdent
+  let isIdChar (c : Char) := Lean.isIdRest c || c == '.' || c == '!' || c == '?'
+  let chars := t.toList
+  -- Optional leading bracket group, e.g. `(f x)` or `⟨a, b⟩`
+  let mut rest := chars
+  match chars.head? with
+  | some openCh =>
+    let closeCh? : Option Char :=
+      if openCh == '(' then some ')' else if openCh == '[' then some ']'
+      else if openCh == '{' then some '}' else if openCh == '⟨' then some '⟩' else none
+    if let some closeCh := closeCh? then
+      let mut depth : Int := 0
+      let mut idx := 0
+      let mut closeIdx? : Option Nat := none
+      for c in chars do
+        if c == openCh then depth := depth + 1
+        else if c == closeCh then depth := depth - 1
+        if depth == 0 then
+          closeIdx? := some idx
+          break
+        idx := idx + 1
+      let some closeIdx := closeIdx? | return false
+      rest := chars.drop (closeIdx + 1)
+      -- What follows the group must be a projection chain such as `.symm.trans`
+      if !rest.isEmpty && rest.head! != '.' then return false
+  | none => pure ()
+  -- Plain identifier, numeric literal, or projection chain (no spaces, no operators)
+  return rest.all isIdChar
 
 /-- Wrap `s` in parentheses if it is not already atomic. -/
 def wrapParensIfNeeded (s : String) : String :=

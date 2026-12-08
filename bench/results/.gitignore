@@ -1,0 +1,7 @@
+# Only the final result JSONs are tracked (diffs contain third-party code); logs and superseded runs stay local.
+*
+!.gitignore
+!rh-baseline.json
+!pfr.json
+!flt.json
+!carleson.json

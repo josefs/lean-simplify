@@ -93,4 +93,19 @@ def useRecord (k : Nat) : Nat :=
   let r : MyRecord := { val := k, unusedTag := 7 }
   r.val
 
+-- 12. Ascription in a theorem statement (MUST NOT be dropped: `n + 1 > 0` would still
+--     typecheck, but over `Nat` instead of `Int`, changing what the theorem states)
+theorem castStatement (n : Nat) : (n : Int) + 1 > 0 := by omega
+
+-- 13. Layout polish: removing the bullet's `let` keeps `· exact …` on one line, and
+--     `exact id (Ne.symm hy)` becomes `Ne.symm hy` without leftover parentheses
+theorem bulletDemo (p q : Prop) (hp : p) (hq : q) : p ∧ q := by
+  constructor
+  · let x := hp
+    exact x
+  · exact hq
+
+theorem idParenDemo (a b : Nat) (hy : a ≠ b) : b ≠ a := by
+  exact id (Ne.symm hy)
+
 end SingleFileTest

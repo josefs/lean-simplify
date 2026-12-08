@@ -70,30 +70,46 @@ def loadLakeWorkspace (wsDir : System.FilePath) : IO WorkspaceCtx := do
   | .error _ =>
     throw <| IO.userError s!"failed to load Lake workspace at {absDir}"
 
-/-- Discover all `.lean` source files belonging to the root package of a Lake workspace. -/
-def workspaceLeanFiles (wsCtx : WorkspaceCtx) : IO (Array (System.FilePath × Name)) := do
-  let ws := wsCtx.workspace
-  let pkg := ws.root
-  let mut seen : Std.HashSet String := {}
-  let mut result : Array (System.FilePath × Name) := #[]
+/-- Parse the module names imported by `content` (header only, no elaboration). -/
+def parseImportNames (filePath : System.FilePath) (content : String) : IO (Array Name) := do
+  let inputCtx := Parser.mkInputContext content filePath.toString
+  let (header, _, _) ← Parser.parseHeader inputCtx
+  let imps := Elab.headerToImports header (includeInit := false)
+  return imps.map (·.module)
+
+/-- Discover all `.lean` source files belonging to the root package of a Lake workspace:
+    the modules matched by each library's globs and each executable root, plus every root-package
+    module transitively imported by them (Lake's default glob only matches a library's roots). -/
+partial def workspaceLeanFiles (wsCtx : WorkspaceCtx) : IO (Array (System.FilePath × Name)) := do
+  let pkg := wsCtx.workspace.root
+  let mut queue : Array Lake.Module := #[]
   for lib in pkg.leanLibs do
-    let mods ← lib.getModuleArray
-    for m in mods do
-      let p := m.leanFile
-      if ← p.pathExists then
-        let rp := (← IO.FS.realPath p).toString
-        if !seen.contains rp then
-          seen := seen.insert rp
-          result := result.push (p, m.name)
+    queue := queue ++ (← lib.getModuleArray)
   for exe in pkg.leanExes do
-    let m := exe.root
+    queue := queue.push exe.root
+  let mut seenMods : Std.HashSet Name := {}
+  let mut seenPaths : Std.HashSet String := {}
+  let mut result : Array (System.FilePath × Name) := #[]
+  while h : queue.size > 0 do
+    let m := queue[queue.size - 1]
+    queue := queue.pop
+    if seenMods.contains m.name then continue
+    seenMods := seenMods.insert m.name
     let p := m.leanFile
-    if ← p.pathExists then
-      let rp := (← IO.FS.realPath p).toString
-      if !seen.contains rp then
-        seen := seen.insert rp
-        result := result.push (p, m.name)
+    unless ← p.pathExists do continue
+    let rp := (← IO.FS.realPath p).toString
+    if seenPaths.contains rp then continue
+    seenPaths := seenPaths.insert rp
+    result := result.push (p, m.name)
+    for imp in ← parseImportNames p (← IO.FS.readFile p) do
+      if !seenMods.contains imp then
+        if let some im := pkg.findModule? imp then
+          queue := queue.push im
   return result
+
+/-- Root module names of the root package's libraries (their public entry points). -/
+def workspaceLibRoots (wsCtx : WorkspaceCtx) : Array Name :=
+  wsCtx.workspace.root.leanLibs.foldl (fun acc lib => acc ++ lib.roots) #[]
 
 /-- Infer a Lean module name for `filePath` (using the Lake workspace if available). -/
 def inferModuleName (wsCtx? : Option WorkspaceCtx) (filePath : System.FilePath) : IO Name := do
@@ -152,6 +168,97 @@ where
     else
       return #[]
 
+/-- Internal per-file option (never passed to Lean) marking a module whose transitive import
+    closure must be preserved because other modules import it or it is a library root. -/
+def protectImportsKey : Name := `leanSimplify.protectImportClosure
+
+/-- Internal per-file option (never passed to Lean) marking a module that other modules of the
+    workspace import, so that their proofs may unfold its definitions. -/
+def hasImportersKey : Name := `leanSimplify.hasImporters
+
+/-- Internal per-file option (never passed to Lean) holding the original module's
+    `interfaceFingerprint`; verification rejects candidates whose fingerprint differs. -/
+def interfaceHashKey : Name := `leanSimplify.interfaceHash
+
+/-- Remove the tool's internal keys before handing options to Lean. -/
+def stripInternalOpts (opts : Options) : Options :=
+  opts.erase protectImportsKey |>.erase interfaceHashKey |>.erase hasImportersKey
+
+/-- Hash of the names and types of a module's user-written public declarations. Edits that
+    only typecheck locally (e.g. dropping a coercion ascription in a lemma statement, which
+    changes what the lemma states and can break downstream users) change this hash.
+
+    With `withValues` (for modules that other modules import), the values of non-theorem
+    definitions are hashed too, because downstream proofs unfold them. So are the private and
+    auxiliary constants a value refers to, such as abstracted `_proof_n` lemmas, whose statements
+    can change even when the value's own term does not. -/
+def interfaceFingerprint (env : Environment) (withValues : Bool) : UInt64 := Id.run do
+  let sorted := (interfaceEntries env withValues).map (fun (n, h) => (n.toString, h)) |>.qsort (fun a b => a.1 < b.1)
+  return sorted.foldl (fun acc (s, h) => mixHash acc (mixHash (hash s) h)) 7
+where
+  interfaceEntries (env : Environment) (withValues : Bool) : Array (Name × UInt64) := Id.run do
+    let mut entries := #[]
+    for (n, ci) in env.constants.map₂.toList do
+      if isPrivateName n || n.isInternalDetail then continue
+      if (declRangeExt.find? (level := .server) env n).isNone then continue
+      entries := entries.push (n, if withValues then entryHash env ci else ci.type.hash)
+    return entries
+  entryHash (env : Environment) (ci : ConstantInfo) : UInt64 := Id.run do
+    let .defnInfo d := ci | return ci.type.hash
+    let mut acc := mixHash d.type.hash d.value.hash
+    let mut todo := d.value.getUsedConstants.toList
+    let mut seen : NameSet := {}
+    while true do
+      match todo with
+      | [] => break
+      | c :: rest =>
+        todo := rest
+        if seen.contains c || !(c.isInternalDetail || isPrivateName c) then continue
+        seen := seen.insert c
+        let some aux := env.find? c | continue
+        acc := mixHash acc (mixHash (hash c) aux.type.hash)
+        if let .defnInfo ad := aux then
+          acc := mixHash acc ad.value.hash
+          todo := ad.value.getUsedConstants.toList ++ todo
+    return acc
+
+/-- Source positions (in the file that produced `new`) of public declarations whose statement
+    differs from `old`. Returns `none` if a declaration of `old` is missing from `new`, so the
+    change cannot be attributed to a position. -/
+def interfaceChangePositions? (old new : Environment) (withValues : Bool) :
+    Option (Array Position) := Id.run do
+  let newEntries : Std.HashMap Name UInt64 :=
+    (interfaceFingerprint.interfaceEntries new withValues).foldl (fun m (n, h) => m.insert n h) {}
+  let mut out := #[]
+  for (n, h) in interfaceFingerprint.interfaceEntries old withValues do
+    match newEntries[n]? with
+    | none => return none
+    | some h' =>
+      if h != h' then
+        match declRangeExt.find? (level := .server) new n with
+        | some r => out := out.push r.range.pos
+        | none => return none
+  return some out
+
+/-- The expected interface fingerprint recorded in `opts`, if any. -/
+def expectedInterface? (opts : Options) : Option UInt64 :=
+  match opts.find? interfaceHashKey with
+  | some (.ofNat n) => some n.toUInt64
+  | _ => none
+
+/-- Record `ef`'s interface fingerprint in `opts` (unless one is already recorded). -/
+def withInterfaceOf (opts : Options) (env : Environment) : Options :=
+  if (expectedInterface? opts).isSome then opts
+  else opts.insert interfaceHashKey
+    (.ofNat (interfaceFingerprint env (opts.getBool hasImportersKey)).toNat)
+
+/-- Error message if `env`'s interface differs from the one recorded in `opts`. -/
+def interfaceMismatch? (opts : Options) (env : Environment) : Option String :=
+  match expectedInterface? opts with
+  | some h => if interfaceFingerprint env (opts.getBool hasImportersKey) != h then
+      some "edit changes the statement or definition of a public declaration" else none
+  | none => none
+
 private unsafe def enableInitializersImpl : IO Unit :=
   Lean.enableInitializersExecution
 
@@ -165,7 +272,7 @@ def elaborateSource (filePath : System.FilePath) (moduleName : Name) (content : 
     (baseOpts : Options := {}) : IO ElaboratedFile := do
   let inputCtx := Parser.mkInputContext content filePath.toString
   let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts := baseOpts
+  let opts := stripInternalOpts baseOpts
     |>.setBool `Elab.async false
     |>.setBool `linter.unusedVariables false
   ensureInitializersEnabled
@@ -199,7 +306,7 @@ def elaborateSourceWithEnv (filePath : System.FilePath) (moduleName : Name) (con
     (headerEnv : Environment) (baseOpts : Options := {}) : IO ElaboratedFile := do
   let inputCtx := Parser.mkInputContext content filePath.toString
   let (headerStx, parserState, messages) ← Parser.parseHeader inputCtx
-  let opts := baseOpts
+  let opts := stripInternalOpts baseOpts
     |>.setBool `Elab.async false
     |>.setBool `linter.unusedVariables false
   let cmdState := Command.mkState headerEnv messages opts
@@ -282,6 +389,9 @@ def runInternalCheck (args : List String) : IO UInt32 := do
         if msg.severity == .error then
           IO.eprintln (← msg.toString)
       return 1
+    if let some err := interfaceMismatch? opts ef.env then
+      IO.eprintln err
+      return 1
     if !stagePathStr.isEmpty then
       let outPath := System.FilePath.mk stagePathStr
       if let some parent := outPath.parent then
@@ -349,6 +459,8 @@ def checkSource (filePath : System.FilePath) (moduleName : Name) (content : Stri
   | some hEnv =>
     let ef ← elaborateSourceWithEnv filePath moduleName content hEnv baseOpts
     if !ef.hasErrors then
+      if let some err := interfaceMismatch? baseOpts ef.env then
+        return (false, #[err])
       return (true, #[])
     let mut errs : Array String := #[]
     for msg in ef.messages.toList do

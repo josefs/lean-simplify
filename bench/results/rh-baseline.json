@@ -1,0 +1,45 @@
+{
+  "name": "rh-baseline",
+  "url": "https://github.com/leanprover-community/riemann-hypothesis",
+  "commit": "de330e73d828ea08f621cb28395d48480806d00f",
+  "toolchain": "leanprover/lean4:v4.37.0-rc1",
+  "flags": "",
+  "seconds": 34940,
+  "builds_after": true,
+  "diffstat": " 527 files changed, 1256 insertions(+), 1994 deletions(-)",
+  "before": {
+    "files": 805,
+    "lines": 477086,
+    "bytes": 30045271,
+    "code_lines": 300091,
+    "code_chars": 16684152,
+    "imports": 1743,
+    "decls": 23782,
+    "theorems": 18191
+  },
+  "after": {
+    "files": 805,
+    "lines": 476348,
+    "bytes": 30001183,
+    "code_lines": 299390,
+    "code_chars": 16649304,
+    "imports": 1743,
+    "decls": 23782,
+    "theorems": 18191
+  },
+  "passes": {
+    "applied": {
+      "reduce-expr": 169,
+      "inline-local": 584,
+      "drop-type-ascriptions": 805,
+      "dead-locals": 241
+    },
+    "reverted": {
+      "reduce-expr": 93,
+      "inline-local": 142,
+      "drop-type-ascriptions": 613,
+      "dead-locals": 508
+    }
+  },
+  "note": "Final build failed on one reduce-expr edit (id fun -> fun in def exponentOf, src/Lib/GLn/SchurModule/Basic.lean) that changed an abstracted _proof_n constant and broke a downstream simp. That hunk was reverted manually and the full project then built; the tool now rejects such edits (commit 0075c23)."
+}
